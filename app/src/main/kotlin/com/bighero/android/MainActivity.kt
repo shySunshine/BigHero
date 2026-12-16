@@ -3,8 +3,10 @@ package com.bighero.android
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -28,6 +30,7 @@ class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    requestHighestSameResolutionRefreshRate()
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
       val granted = ContextCompat.checkSelfPermission(
@@ -62,7 +65,30 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onStop() {
-    super.onStop()
     viewModel.setAppInForeground(false)
+    super.onStop()
+  }
+
+  private fun requestHighestSameResolutionRefreshRate() {
+    runCatching {
+      val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        this.display
+      } else {
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay
+      } ?: getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+      val currentMode = display.mode ?: return
+      val bestMode = display.supportedModes
+        .filter {
+          it.physicalWidth == currentMode.physicalWidth &&
+            it.physicalHeight == currentMode.physicalHeight
+        }
+        .maxByOrNull { it.refreshRate } ?: return
+      if (bestMode.modeId != currentMode.modeId && bestMode.refreshRate > currentMode.refreshRate) {
+        val lp = window.attributes
+        lp.preferredDisplayModeId = bestMode.modeId
+        window.attributes = lp
+      }
+    }
   }
 }

@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -227,6 +228,15 @@ internal fun SettingsSheetContent(
         title = "电脑版画面",
         checked = settings.desktopMode,
         onCheckedChange = { onUpdateSettings(settings.copy(desktopMode = it)) },
+      )
+
+      HorizontalDivider(color = palette.borderSubtle, thickness = 1.dp)
+
+      SettingsSwitchRow(
+        title = "全屏模式",
+        checked = settings.fullscreenMode,
+        onCheckedChange = { onUpdateSettings(settings.copy(fullscreenMode = it)) },
+        switchTestTag = "switch_fullscreen_mode",
       )
     }
 
@@ -503,6 +513,7 @@ private fun SettingsSwitchRow(
   title: String,
   checked: Boolean,
   onCheckedChange: (Boolean) -> Unit,
+  switchTestTag: String? = null,
 ) {
   val palette = BigHeroTheme.palette
   Row(
@@ -518,7 +529,11 @@ private fun SettingsSwitchRow(
       modifier = Modifier.weight(1f),
     )
     Spacer(Modifier.width(8.dp))
-    Switch(checked = checked, onCheckedChange = onCheckedChange)
+    Switch(
+      checked = checked,
+      onCheckedChange = onCheckedChange,
+      modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier,
+    )
   }
 }
 

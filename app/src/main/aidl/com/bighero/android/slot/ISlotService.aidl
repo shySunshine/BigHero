@@ -12,16 +12,18 @@ interface ISlotService {
     void updateThrottlePolicy(
         String activeId,
         boolean inForeground,
+        boolean isScreenLocked,
         int bgFps,
         int offScreenFps,
         float renderScale,
         boolean skipGpu,
         boolean nativeSab,
+        boolean fullscreenMode,
         in String[] clickingAccountIds,
         in int[] clickingMinFps
     );
-    void dispatchClick(String accountId, float rx, float ry, int offsetPx, boolean showRipple);
-    void clearRipple();
+    boolean dispatchClick(String accountId, float rx, float ry, int offsetPx, boolean showRipple);
+    oneway void clearRipple();
     void clearAccountData(String accountId);
 
     // Returns a Bundle containing SurfaceControlViewHost.SurfacePackage under key "surface_pkg" (API 30+)

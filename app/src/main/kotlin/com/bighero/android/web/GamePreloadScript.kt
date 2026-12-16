@@ -14,11 +14,19 @@ package com.bighero.android.web
  */
 object GamePreloadScript {
 
-  fun build(bridgePort: Int, bridgeToken: String, initRenderScale: Float = 1.5f): String {
+  fun build(
+    bridgePort: Int,
+    bridgeToken: String,
+    initRenderScale: Float = 1.5f,
+    fullscreenCssWidth: Int = 0,
+    fullscreenCssHeight: Int = 0,
+  ): String {
     val bridgeBase = "http://127.0.0.1:$bridgePort"
     val corePrelude = buildCorePrelude(bridgeBase, bridgeToken)
     val escapedPrelude = jsStringLiteral(corePrelude)
     val safeInitScale = if (initRenderScale.isFinite() && initRenderScale > 0f) initRenderScale else 0f
+    val safeFullW = fullscreenCssWidth.coerceAtLeast(0)
+    val safeFullH = fullscreenCssHeight.coerceAtLeast(0)
 
     return """
       (function() {
@@ -29,12 +37,20 @@ object GamePreloadScript {
         try {
           var nativeDpr = Number(window.devicePixelRatio) || 1;
           var renderScale = $safeInitScale;
+          var targetVw = $safeFullW;
+          var targetVh = $safeFullH;
           try {
             if (window.top && window.top !== window && typeof window.top.__bhRenderScale === 'number') {
               renderScale = window.top.__bhRenderScale;
             }
+            if (window.top && window.top !== window && typeof window.top.__bhTargetVw === 'number') {
+              targetVw = window.top.__bhTargetVw;
+              targetVh = window.top.__bhTargetVh || 0;
+            }
           } catch (_) {}
           window.__bhRenderScale = renderScale;
+          window.__bhTargetVw = targetVw;
+          window.__bhTargetVh = targetVh;
 
           var applyDprGetter = function(win) {
             if (!win || win.__bhDprPatched) return;
@@ -60,25 +76,43 @@ object GamePreloadScript {
             }
           } catch (_) {}
           window.__bhSkipGpu = skipGpu;
-          window.__bhReadyReported = false;
           window.__bhKeepDrawAt = 0;
           window.__bhKeepDrawUntil = 0;
 
+          // 游戏加载后会清理子窗口的全局属性，保留通信对象和绘制状态。
+          var gameTop = window.top;
+          var isWanyiwanHost = location.hostname === 'wanyiwan.top' || location.hostname.endsWith('.wanyiwan.top');
+          var isTopDocument = window === gameTop;
+          var gameBridge = window.__bhBridge;
+          var stageSent = false;
+          var readySent = false;
+          var reportStageVisible = function() {
+            if (stageSent || readySent) return;
+            if (isTopDocument && isWanyiwanHost &&
+                !document.documentElement.classList.contains('__bh_game_active')) {
+              window.__bhPendingStageVisible = true;
+              return;
+            }
+            if (isTopDocument) {
+              window.__bhPendingStageVisible = false;
+              if (gameBridge) gameBridge.postMessage(JSON.stringify({ type: 'stage_ready' }));
+            } else {
+              gameTop.postMessage({ __bhChildStageVisible: true }, '*');
+            }
+            stageSent = true;
+          };
+          window.__bhReportStageVisible = reportStageVisible;
+
           var reportGameReady = function(nativeSabFlag) {
-            if (window.__bhReadyReported) return;
-            window.__bhReadyReported = true;
-            var isNativeSab = (typeof nativeSabFlag === 'boolean') ? nativeSabFlag : !window.__bhSabActive;
-            try {
-              if (window.__bhBridge && typeof window.__bhBridge.postMessage === 'function') {
-                window.__bhBridge.postMessage(JSON.stringify({ type: 'ready', nativeSab: isNativeSab }));
-                return;
-              }
-            } catch (_) {}
-            try {
-              if (window.top && window.top !== window) {
-                window.top.postMessage({ __bhChildReady: true, nativeSab: isNativeSab }, '*');
-              }
-            } catch (_) {}
+            if (readySent || (isTopDocument && isWanyiwanHost && !stageSent)) return;
+            var nativeSab = typeof nativeSabFlag === 'boolean' ? nativeSabFlag : !window.__bhSabActive;
+            if (isTopDocument) {
+              if (gameBridge) gameBridge.postMessage(JSON.stringify({ type: 'ready', nativeSab: nativeSab }));
+            } else {
+              gameTop.postMessage({ __bhChildReady: true, nativeSab: nativeSab }, '*');
+            }
+            readySent = true;
+            if (releaseDirs) releaseDirs();
           };
           window.__bhReportReady = reportGameReady;
 
@@ -99,17 +133,21 @@ object GamePreloadScript {
                   return origBindFb.apply(this, arguments);
                 };
               }
-              var shouldSkipDefaultFbo = function(gl) {
-                if (!window.__bhReadyReported) {
-                  var ts = Date.now();
-                  if (ts - lastCountedFrameTs >= 12) {
-                    lastCountedFrameTs = ts;
-                    drawFrameCount++;
-                    if (drawFrameCount >= 20) {
-                      reportGameReady();
-                    }
-                  }
+              var countVisibleFrame = function(gl) {
+                var ts = Date.now();
+                if (ts - lastCountedFrameTs < 12 || gl.__bhBoundFb) return;
+                lastCountedFrameTs = ts;
+                var canvas = gl.canvas;
+                if (!canvas || !canvas.isConnected || !canvas.clientWidth || !canvas.clientHeight) return;
+                drawFrameCount++;
+                if (drawFrameCount === 1 || drawFrameCount === 20) {
+                  var win = canvas.ownerDocument.defaultView;
+                  if (win && typeof win.__bhSyncCanvasAspect === 'function') win.__bhSyncCanvasAspect();
+                  if (drawFrameCount === 1) reportStageVisible();
+                  else reportGameReady();
                 }
+              };
+              var shouldSkipDefaultFbo = function(gl) {
                 if (!window.__bhSkipGpu || gl.__bhBoundFb) return false;
                 var now = Date.now();
                 if (now <= window.__bhKeepDrawUntil) return false;
@@ -125,7 +163,9 @@ object GamePreloadScript {
                 if (typeof orig !== 'function') return;
                 ctx[name] = function() {
                   if (shouldSkipDefaultFbo(this)) return;
-                  return orig.apply(this, arguments);
+                  var result = orig.apply(this, arguments);
+                  if (!readySent && name !== 'clear') countVisibleFrame(this);
+                  return result;
                 };
               };
               wrapDrawMethod('drawArrays');
@@ -158,6 +198,14 @@ object GamePreloadScript {
                 }
                 if (isGl && ctx) {
                   instrumentWebGlCtx(ctx);
+                  try {
+                    if (typeof win.__bhSyncCanvasAspect === 'function') {
+                      win.__bhSyncCanvasAspect();
+                      setTimeout(win.__bhSyncCanvasAspect, 100);
+                      setTimeout(win.__bhSyncCanvasAspect, 500);
+                      setTimeout(win.__bhSyncCanvasAspect, 1500);
+                    }
+                  } catch (_) {}
                 }
                 return ctx;
               };
@@ -232,10 +280,8 @@ object GamePreloadScript {
           wrapAudioCtxOn(window, 'AudioContext');
           wrapAudioCtxOn(window, 'webkitAudioContext');
 
-          var isWanyiwanHost = false;
           var isPaladinxHost = false;
           try {
-            isWanyiwanHost = location.hostname.indexOf('wanyiwan.top') !== -1;
             isPaladinxHost = (
               window !== window.top &&
               (location.pathname.indexOf('/web') === 0 ||
@@ -257,6 +303,46 @@ object GamePreloadScript {
             }
             if (cwHref !== '' && cwHref !== 'about:blank' && cwHref !== (location.origin + '/')) return;
             applyDprGetter(cw);
+            // 游戏通过浏览器视口初始化画布；桌面 UA 下 innerWidth 和 screen 会大于实际移动 WebView 视口。
+            try {
+              var gameScreen = cw.screen;
+              var nativeScreenWidth = Number(gameScreen.width) || 0;
+              var nativeScreenHeight = Number(gameScreen.height) || 0;
+              var viewportDimension = function(property, targetProperty, fallbackDimension) {
+                var root = cw.document && cw.document.documentElement;
+                var rootSize = root && root[property];
+                var targetSize = Number(window[targetProperty]) || 0;
+                return Math.round(rootSize || targetSize || fallbackDimension);
+              };
+              var screenViewportWidth = function() {
+                return viewportDimension('clientWidth', '__bhTargetVw', nativeScreenWidth);
+              };
+              var screenViewportHeight = function() {
+                return viewportDimension('clientHeight', '__bhTargetVh', nativeScreenHeight);
+              };
+              Object.defineProperty(gameScreen, 'width', {
+                configurable: true,
+                enumerable: true,
+                get: screenViewportWidth
+              });
+              Object.defineProperty(gameScreen, 'height', {
+                configurable: true,
+                enumerable: true,
+                get: screenViewportHeight
+              });
+              if (Object.getOwnPropertyDescriptor(cw, 'innerWidth').configurable) {
+                Object.defineProperty(cw, 'innerWidth', {
+                  configurable: true,
+                  get: function() { return screenViewportWidth(); }
+                });
+              }
+              if (Object.getOwnPropertyDescriptor(cw, 'innerHeight').configurable) {
+                Object.defineProperty(cw, 'innerHeight', {
+                  configurable: true,
+                  get: function() { return screenViewportHeight(); }
+                });
+              }
+            } catch (_) {}
             cw.__bhSkipGpu = window.__bhSkipGpu;
             patchWebGlContext(cw);
             wrapAudioCtxOn(cw, 'AudioContext');
@@ -328,7 +414,9 @@ object GamePreloadScript {
                 if (typeof origClose === 'function') {
                   cw.Document.prototype.close = function() {
                     this.__bhIsOpen = false;
-                    return origClose.apply(this, arguments);
+                    var closeRes = origClose.apply(this, arguments);
+                    try { bridgeSameOriginChildWindow(cw); } catch (_) {}
+                    return closeRes;
                   };
                 }
               }
@@ -349,6 +437,7 @@ object GamePreloadScript {
                 var cachedScaleAt = 0;
                 var invalidateCanvasScale = function() { cachedScaleAt = 0; };
                 try { cw.addEventListener('resize', invalidateCanvasScale); } catch (_) {}
+                try { cw.addEventListener('__bhAspectSynced', invalidateCanvasScale); } catch (_) {}
                 var getCanvasScale = function() {
                   try {
                     var now = Date.now();
@@ -402,8 +491,10 @@ object GamePreloadScript {
                   if (!ev || typeof ev !== 'object') return ev;
                   return new Proxy(ev, {
                     get: function(target, prop) {
-                      if (prop === 'clientX' || prop === 'pageX' || prop === 'x' || prop === 'offsetX') return (target[prop] - sc.left) * sc.sx;
-                      if (prop === 'clientY' || prop === 'pageY' || prop === 'y' || prop === 'offsetY') return (target[prop] - sc.top) * sc.sy;
+                      if (prop === 'offsetX') return target.offsetX * sc.sx;
+                      if (prop === 'offsetY') return target.offsetY * sc.sy;
+                      if (prop === 'clientX' || prop === 'pageX' || prop === 'x') return (target[prop] - sc.left) * sc.sx;
+                      if (prop === 'clientY' || prop === 'pageY' || prop === 'y') return (target[prop] - sc.top) * sc.sy;
                       if (prop === 'touches' || prop === 'changedTouches' || prop === 'targetTouches') {
                         return wrapTouchList(target[prop], sc);
                       }
@@ -451,7 +542,8 @@ object GamePreloadScript {
             // Run visibility/addEventListener filter AFTER EventTarget touch-scaling wrap so Document/Window listeners chain through it
             patchVisibilityOn(cw);
 
-            // Ensure about:blank child document never applies CSS zoom/transform/oversized body that shifts touch coords
+            // Ensure about:blank child document never applies CSS zoom/transform/oversized body that shifts touch coords,
+            // and fit fixed-ratio canvases (e.g. 9:16 paladinx) fully inside the viewport without cropping or stretching.
             try {
               var cdoc = cw.document;
               if (cdoc && !cdoc.getElementById('__bh_child_fit')) {
@@ -459,8 +551,135 @@ object GamePreloadScript {
                 if (chost) {
                   var cst = cdoc.createElement('style');
                   cst.id = '__bh_child_fit';
-                  cst.textContent = 'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; zoom: 1 !important; transform: none !important; touch-action: none !important; user-select: none !important; -webkit-user-select: none !important; -webkit-touch-callout: none !important; } canvas { touch-action: none !important; }';
+                  cst.textContent = 'html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; height: 100% !important; overflow: hidden !important; background: #000 !important; zoom: 1 !important; transform: none !important; touch-action: none !important; user-select: none !important; -webkit-user-select: none !important; -webkit-touch-callout: none !important; } canvas { touch-action: none !important; }';
                   chost.appendChild(cst);
+                }
+              }
+              if (!cw.__bhAspectPatched) {
+                cw.__bhAspectPatched = true;
+                var applyingAspect = false;
+                var observedCanvas = null;
+                var aspectCanvasObs = null;
+                var syncCanvasAspect = function() {
+                  if (applyingAspect) return;
+                  try {
+                    var doc = cw.document;
+                    if (!doc) return;
+                    var c = doc.querySelector('canvas');
+                    if (!c || c.width <= 0 || c.height <= 0) return;
+                    if (c !== observedCanvas && typeof MutationObserver !== 'undefined') {
+                      if (aspectCanvasObs) {
+                        try { aspectCanvasObs.disconnect(); } catch (_) {}
+                      }
+                      observedCanvas = c;
+                      aspectCanvasObs = new MutationObserver(function() {
+                        if (!applyingAspect) syncCanvasAspect();
+                      });
+                      // 只监听游戏修改的画布缓冲区尺寸，避免适配器写入 style 后再次触发自身。
+                      aspectCanvasObs.observe(c, { attributes: true, attributeFilter: ['width', 'height'] });
+                    }
+                    // Desktop UA 下 innerWidth 可能是布局虚拟宽度（如 788px），实际可见区域以根节点尺寸为准。
+                    var vw = (doc.documentElement && doc.documentElement.clientWidth) || cw.innerWidth || 0;
+                    var vh = (doc.documentElement && doc.documentElement.clientHeight) || cw.innerHeight || 0;
+                    if (vw <= 0 || vh <= 0) return;
+                    var canvasRatio = c.width / c.height;
+                    var viewRatio = vw / vh;
+                    var ratioDiff = Math.abs(canvasRatio - viewRatio) / canvasRatio;
+                    applyingAspect = true;
+                    try {
+                      if (ratioDiff <= 0.02) {
+                        if (c.__bhAspectFitted) {
+                          c.style.removeProperty('position');
+                          c.style.removeProperty('left');
+                          c.style.removeProperty('top');
+                          c.style.setProperty('width', '100%', 'important');
+                          c.style.setProperty('height', '100%', 'important');
+                          c.__bhAspectFitted = false;
+                        }
+                      } else {
+                        var targetW, targetH;
+                        if (viewRatio < canvasRatio) {
+                          targetW = vw;
+                          targetH = vw / canvasRatio;
+                        } else {
+                          targetH = vh;
+                          targetW = vh * canvasRatio;
+                        }
+                        var left = (vw - targetW) / 2;
+                        var top = (vh - targetH) / 2;
+                        var leftPx = left.toFixed(2) + 'px';
+                        var topPx = top.toFixed(2) + 'px';
+                        var widthPx = targetW.toFixed(2) + 'px';
+                        var heightPx = targetH.toFixed(2) + 'px';
+                        var inlinePxMatches = function(value, target) {
+                          var normalized = String(value || '').trim();
+                          if (normalized.slice(-2) !== 'px') return false;
+                          var actual = parseFloat(normalized);
+                          return isFinite(actual) && Math.abs(actual - target) < 0.5;
+                        };
+                        if (
+                          c.style.position !== 'fixed' ||
+                          !inlinePxMatches(c.style.left, left) ||
+                          !inlinePxMatches(c.style.top, top) ||
+                          !inlinePxMatches(c.style.width, targetW) ||
+                          !inlinePxMatches(c.style.height, targetH)
+                        ) {
+                          c.style.setProperty('position', 'fixed', 'important');
+                          c.style.setProperty('left', leftPx, 'important');
+                          c.style.setProperty('top', topPx, 'important');
+                          c.style.setProperty('width', widthPx, 'important');
+                          c.style.setProperty('height', heightPx, 'important');
+                          c.style.setProperty('max-width', 'none', 'important');
+                          c.style.setProperty('max-height', 'none', 'important');
+                          c.style.setProperty('margin', '0', 'important');
+                          c.style.setProperty('transform', 'none', 'important');
+                        }
+                        c.__bhAspectFitted = true;
+                      }
+                    } finally {
+                      applyingAspect = false;
+                    }
+                    try { cw.dispatchEvent(new Event('__bhAspectSynced')); } catch (_) {}
+                  } catch (_) {
+                    applyingAspect = false;
+                  }
+                };
+                cw.__bhSyncCanvasAspect = syncCanvasAspect;
+                try { cw.addEventListener('resize', syncCanvasAspect); } catch (_) {}
+                try { window.addEventListener('resize', syncCanvasAspect); } catch (_) {}
+                cw.__bhAttachAspectObservers = function() {
+                  try {
+                    var curDoc = cw.document;
+                    var curEl = curDoc && curDoc.documentElement;
+                    if (!curEl || cw.__bhObservedDocEl === curEl) return;
+                    if (cw.__bhDomAspectObs) {
+                      try { cw.__bhDomAspectObs.disconnect(); } catch (_) {}
+                    }
+                    if (cw.__bhResizeAspectObs) {
+                      try { cw.__bhResizeAspectObs.disconnect(); } catch (_) {}
+                    }
+                    cw.__bhObservedDocEl = curEl;
+                    if (typeof MutationObserver !== 'undefined') {
+                      var domObs = new MutationObserver(function() {
+                        if (!observedCanvas || !observedCanvas.isConnected) {
+                          syncCanvasAspect();
+                        }
+                      });
+                      domObs.observe(curEl, { childList: true, subtree: true });
+                      cw.__bhDomAspectObs = domObs;
+                    }
+                  } catch (_) {}
+                };
+                cw.__bhAttachAspectObservers();
+                syncCanvasAspect();
+                setTimeout(syncCanvasAspect, 300);
+                setTimeout(syncCanvasAspect, 1200);
+              } else {
+                if (typeof cw.__bhAttachAspectObservers === 'function') {
+                  cw.__bhAttachAspectObservers();
+                }
+                if (typeof cw.__bhSyncCanvasAspect === 'function') {
+                  cw.__bhSyncCanvasAspect();
                 }
               }
             } catch (_) {}
@@ -1043,6 +1262,17 @@ object GamePreloadScript {
               if (typeof ev.data.__bhSkipGpu === 'boolean' && typeof window.__bhSetSkipGpu === 'function') {
                 window.__bhSetSkipGpu(ev.data.__bhSkipGpu);
               }
+              if (typeof ev.data.__bhViewportW === 'number' && typeof ev.data.__bhViewportH === 'number' &&
+                  typeof window.__bhSetViewportSize === 'function') {
+                window.__bhSetViewportSize(ev.data.__bhViewportW, ev.data.__bhViewportH);
+              }
+              if (ev.data.__bhChildStageVisible || ev.data.__bhChildReady) {
+                var gameFrame = document.querySelector('iframe#game-iframe, iframe.__bh_game_iframe');
+                if (!gameFrame || ev.source !== gameFrame.contentWindow) return;
+              }
+              if (ev.data.__bhChildStageVisible === true && typeof window.__bhReportStageVisible === 'function') {
+                window.__bhReportStageVisible();
+              }
               if (ev.data.__bhChildReady === true && typeof window.__bhReportReady === 'function') {
                 window.__bhReportReady(ev.data.nativeSab);
               }
@@ -1096,28 +1326,162 @@ object GamePreloadScript {
         // auto-fit the game iframe to 100vw x 100vh with transform reset so canvas matches viewport 1:1.
         // Note: use distinct variable names so we never shadow the outer `isPaladinxHost` closure!
         try {
-          var fitIsWanyiwanHost = location.hostname.indexOf('wanyiwan.top') !== -1;
-          var fitIsTopShell = (window === window.top && fitIsWanyiwanHost);
-          var fitIsPaladinxHost = (window !== window.top && fitIsWanyiwanHost && location.pathname.indexOf('/web') === 0);
+          var fitIsTopShell = (window === window.top && isWanyiwanHost);
+          var fitIsPaladinxHost = (window !== window.top && isWanyiwanHost && location.pathname.indexOf('/web') === 0);
           if (fitIsTopShell || fitIsPaladinxHost) {
+            // 启动时同一批资源会逐级重复打开父目录。仅复用当前页面内成功读取的目录，文件照常读写。
+            if (fitIsTopShell && window.FileSystemDirectoryHandle) {
+              var dirs = FileSystemDirectoryHandle.prototype;
+              var openDir = dirs.getDirectoryHandle;
+              var removeEntry = dirs.removeEntry;
+              var children = new WeakMap();
+              var lookupDir = async function(name, options) {
+                if (children && options && options.create) children.delete(this);
+                if (!children || typeof name !== 'string' || (options && options.create)) {
+                  return openDir.apply(this, arguments);
+                }
+                var byName = children.get(this);
+                if (!byName) {
+                  byName = new Map();
+                  children.set(this, byName);
+                }
+                if (byName.has(name)) return byName.get(name);
+                var handle = await openDir.apply(this, arguments);
+                byName.set(name, handle);
+                return handle;
+              };
+              var invalidateDirs = function() {
+                if (children) children = new WeakMap();
+                return removeEntry.apply(this, arguments);
+              };
+              dirs.getDirectoryHandle = lookupDir;
+              dirs.removeEntry = invalidateDirs;
+              var releaseDirs = function() {
+                children = null;
+                if (dirs.getDirectoryHandle === lookupDir) dirs.getDirectoryHandle = openDir;
+                if (dirs.removeEntry === invalidateDirs) dirs.removeEntry = removeEntry;
+              };
+              setTimeout(releaseDirs, 90000);
+            }
+            // 只复用带版本标识的公开资源包。账号各自使用浏览器缓存，保留原响应和跨域头。
+            if (fitIsTopShell && window.fetch && window.caches) {
+              var originalFetch = window.fetch.bind(window);
+              var packageUrl = /^https:\/\/mdn[.]alipayobjects[.]com\/gamecenteruprod_pkg\/afts\/file\/[A-Za-z0-9_-]{32}$/;
+              var isFreshPackage = function(response) {
+                if (!response || response.status !== 200 || response.redirected) return false;
+                var headers = response.headers;
+                var policy = headers.get('cache-control') || '';
+                var maxAge = /(?:^|,)\s*max-age=(\d+)/i.exec(policy);
+                var date = Date.parse(headers.get('date'));
+                return maxAge && !/no-store|no-cache|private/i.test(policy) &&
+                  headers.get('content-type') === 'application/octet-stream' &&
+                  Number(headers.get('content-length')) > 0 &&
+                  Date.now() < date + Number(maxAge[1]) * 1000;
+              };
+              var fetchPackage = async function(url, request) {
+                var cache;
+                try {
+                  cache = await caches.open('bh-game-packages-v1');
+                  var cached = await cache.match(url);
+                  if (isFreshPackage(cached)) return cached;
+                  if (cached) await cache.delete(url);
+                } catch (err) {
+                  console.warn('[BigHero] Package cache unavailable', err.name);
+                }
+                var response = await originalFetch(request);
+                if (cache && isFreshPackage(response)) {
+                  cache.put(url, response.clone()).then(async function() {
+                    var keys = await cache.keys();
+                    for (var i = 0; i < keys.length - 2; i++) await cache.delete(keys[i]);
+                  }).catch(function(err) { console.warn('[BigHero] Package cache write failed', err.name); });
+                }
+                return response;
+              };
+              window.fetch = function(input, init) {
+                var url = typeof input === 'string' ? input : input && input.url;
+                if (packageUrl.test(url)) {
+                  var rawMethod = (init && init.method) || (typeof input !== 'string' && input && input.method) || 'GET';
+                  var hasBody = (init && init.body != null) || (typeof input !== 'string' && input && input.body != null);
+                  if (String(rawMethod).toUpperCase() === 'GET' && !hasBody) {
+                    var req = null;
+                    try { req = new Request(input, init); } catch (_) {}
+                    if (req) {
+                      if (req.method === 'GET' && req.credentials !== 'include' && !req.headers.has('Range') &&
+                          !req.headers.has('Authorization') && req.cache === 'default' && !req.signal.aborted) {
+                        return fetchPackage(url, req);
+                      }
+                      return originalFetch(req);
+                    }
+                  }
+                }
+                return originalFetch.apply(null, arguments);
+              };
+            }
             var ensureNoZoomViewport = function() {
               try {
                 var head = document.head || document.documentElement;
                 if (!head) return;
                 var vp = document.querySelector('meta[name="viewport"]');
-                var content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no';
+                var content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover';
                 if (!vp) {
                   vp = document.createElement('meta');
                   vp.name = 'viewport';
                   vp.content = content;
                   head.appendChild(vp);
-                } else if (String(vp.content || '').indexOf('user-scalable=no') === -1) {
+                } else if (String(vp.content || '').indexOf('viewport-fit=cover') === -1 || String(vp.content || '').indexOf('user-scalable=no') === -1) {
                   vp.content = content;
                 }
               } catch (_) {}
             };
+            var applyViewportVars = function() {
+              try {
+                var root = document.documentElement;
+                if (!root) return;
+                var w = Number(window.__bhTargetVw) || 0;
+                var h = Number(window.__bhTargetVh) || 0;
+                if (w > 0 && h > 0) {
+                  // 若当前处于横屏但传入的是竖屏物理尺寸，自动按方向对调。
+                  var curW = window.innerWidth || 0;
+                  var curH = window.innerHeight || 0;
+                  if (curW > 0 && curH > 0 && ((curW > curH) !== (w > h))) {
+                    var tmp = w; w = h; h = tmp;
+                  }
+                  root.style.setProperty('--bh-vw', Math.abs(curW - w) <= 1 ? '100vw' : w + 'px');
+                  root.style.setProperty('--bh-vh', Math.abs(curH - h) <= 1 ? '100vh' : h + 'px');
+                  root.classList.toggle('__bh_portrait', fitIsTopShell && h > w);
+                } else {
+                  root.classList.remove('__bh_portrait');
+                  root.style.removeProperty('--bh-vw');
+                  root.style.removeProperty('--bh-vh');
+                }
+              } catch (_) {}
+            };
+            window.__bhSetViewportSize = function(w, h) {
+              var nextW = Number(w) > 0 ? Math.round(Number(w)) : 0;
+              var nextH = Number(h) > 0 ? Math.round(Number(h)) : 0;
+              var changed = (window.__bhTargetVw !== nextW || window.__bhTargetVh !== nextH);
+              window.__bhTargetVw = nextW;
+              window.__bhTargetVh = nextH;
+              applyViewportVars();
+              try {
+                var frames = document.querySelectorAll('iframe');
+                for (var i = 0; i < frames.length; i++) {
+                  var fw = frames[i].contentWindow;
+                  if (!fw) continue;
+                  try { fw.postMessage({ __bhViewportW: nextW, __bhViewportH: nextH }, '*'); } catch (_) {}
+                  try {
+                    if (typeof fw.__bhSyncCanvasAspect === 'function') fw.__bhSyncCanvasAspect();
+                    if (changed) fw.dispatchEvent(new Event('resize'));
+                  } catch (_) {}
+                }
+              } catch (_) {}
+              if (changed) {
+                try { window.dispatchEvent(new Event('resize')); } catch (_) {}
+              }
+            };
             var ensureFitStyle = function() {
               ensureNoZoomViewport();
+              applyViewportVars();
               if (document.getElementById('__bh_mobile_fit')) return;
               var host = document.head || document.documentElement;
               if (!host) return;
@@ -1125,9 +1489,9 @@ object GamePreloadScript {
               st.id = '__bh_mobile_fit';
               st.textContent = [
                 'html, body { touch-action: manipulation !important; -webkit-text-size-adjust: 100% !important; }',
-                'html.__bh_game_active, body.__bh_game_active { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; touch-action: none !important; user-select: none !important; -webkit-user-select: none !important; -webkit-touch-callout: none !important; }',
-                '.__bh_fit_ancestor { position: static !important; transform: none !important; filter: none !important; backdrop-filter: none !important; perspective: none !important; contain: none !important; margin: 0 !important; padding: 0 !important; border: none !important; max-width: none !important; max-height: none !important; width: 100vw !important; height: 100vh !important; overflow: visible !important; }',
-                'iframe.__bh_game_iframe { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; min-width: 100vw !important; min-height: 100vh !important; margin: 0 !important; padding: 0 !important; transform: none !important; z-index: 2147483647 !important; border: none !important; background: #000 !important; touch-action: none !important; }'
+                'html.__bh_game_active, body.__bh_game_active { margin: 0 !important; padding: 0 !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; overflow: hidden !important; background: #000 !important; touch-action: none !important; user-select: none !important; -webkit-user-select: none !important; -webkit-touch-callout: none !important; }',
+                '.__bh_fit_ancestor { position: static !important; transform: none !important; filter: none !important; backdrop-filter: none !important; perspective: none !important; contain: none !important; margin: 0 !important; padding: 0 !important; border: none !important; max-width: none !important; max-height: none !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; overflow: visible !important; }',
+                'html:not(.__bh_login_open) iframe#game-iframe, iframe.__bh_game_iframe { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; max-width: var(--bh-vw, 100vw) !important; max-height: var(--bh-vh, 100vh) !important; min-width: var(--bh-vw, 100vw) !important; min-height: var(--bh-vh, 100vh) !important; margin: 0 !important; padding: 0 !important; transform: none !important; z-index: 2147483647 !important; border: none !important; background: #000 !important; touch-action: none !important; }'
               ].join('\n');
               host.appendChild(st);
             };
@@ -1155,9 +1519,26 @@ object GamePreloadScript {
                 }
               } catch (_) {}
             };
+            var loginNotified = false;
+            var notifyLoginOverlay = function() {
+              if (loginNotified) return;
+              loginNotified = true;
+              try {
+                if (window.__bhBridge && typeof window.__bhBridge.postMessage === 'function') {
+                  window.__bhBridge.postMessage(JSON.stringify({ type: 'login' }));
+                }
+              } catch (_) {}
+            };
             var findGameIframe = function() {
               if (fitIsTopShell) {
-                if (hasVisibleLoginOverlay()) return null;
+                if (hasVisibleLoginOverlay()) {
+                  if (document.documentElement) document.documentElement.classList.add('__bh_login_open');
+                  notifyLoginOverlay();
+                  return null;
+                }
+                if (document.documentElement) document.documentElement.classList.remove('__bh_login_open');
+                if (loginNotified && gameBridge) gameBridge.postMessage(JSON.stringify({ type: 'loading' }));
+                loginNotified = false;
                 var byId = document.getElementById('game-iframe');
                 if (byId) {
                   var idSrc = String(byId.src || '').toLowerCase();
@@ -1188,11 +1569,120 @@ object GamePreloadScript {
               }
               return null;
             };
+            // /gameIframe 和 /web 都可能绕过绘制回调。启动时从嵌套页面找到游戏画布，避免页面入口差异卡住就绪状态。
+            var findGameCanvas = function(rootDoc) {
+              var visitedDocs = [];
+              var findInDocument = function(doc, depth) {
+                if (!doc || depth > 8 || visitedDocs.indexOf(doc) !== -1) return null;
+                visitedDocs.push(doc);
+                try {
+                  var mainCanvas = doc.querySelector('#game-container canvas.main, canvas.main');
+                  if (mainCanvas && mainCanvas.isConnected && mainCanvas.width > 0 && mainCanvas.height > 0) {
+                    return mainCanvas;
+                  }
+                  var canvases = doc.querySelectorAll('canvas');
+                  for (var i = 0; i < canvases.length; i++) {
+                    var candidate = canvases[i];
+                    if (candidate.isConnected && candidate.width >= 64 && candidate.height >= 64) return candidate;
+                  }
+                  var frames = doc.querySelectorAll('iframe');
+                  for (var j = 0; j < frames.length; j++) {
+                    try {
+                      var nestedCanvas = findInDocument(frames[j].contentDocument, depth + 1);
+                      if (nestedCanvas) return nestedCanvas;
+                    } catch (_) {}
+                  }
+                } catch (_) {}
+                return null;
+              };
+              return findInDocument(rootDoc, 0);
+            };
+            var watchFirstPaint = function(frame) {
+              if (!fitIsTopShell || frame.__bhWatchingPaint) return;
+              frame.__bhWatchingPaint = true;
+              var sample = document.createElement('canvas');
+              sample.width = 8;
+              sample.height = 12;
+              var ctx = sample.getContext('2d', { willReadFrequently: true });
+              var hits = 0;
+              var lastCanvas = null;
+              var check = function() {
+                if (!frame.isConnected || readySent) return;
+                var canvas = null;
+                try { canvas = findGameCanvas(frame.contentDocument); } catch (_) {}
+                if (canvas !== lastCanvas) {
+                  hits = 0;
+                  lastCanvas = canvas;
+                  sample.width = 8;
+                }
+                var frameWidth = frame.clientWidth;
+                var frameHeight = frame.clientHeight;
+                var gameAspect = canvas && canvas.height > 0 ? canvas.width / canvas.height : 0;
+                // 允许按等比例放大的画布超过视口边缘，避免竖屏画布被误判为未完成加载。
+                var expectedWidth = gameAspect > 0 ? Math.min(frameWidth, frameHeight * gameAspect) : 0;
+                var expectedHeight = gameAspect > 0 ? Math.min(frameHeight, frameWidth / gameAspect) : 0;
+                if (!ctx || !canvas || !canvas.width || !canvas.height || frameWidth <= 0 || frameHeight <= 0 || loginNotified ||
+                    canvas.clientHeight < expectedHeight * 0.8 || canvas.clientWidth < expectedWidth * 0.8) {
+                  setTimeout(check, 500);
+                  return;
+                }
+                if (!stageSent) reportStageVisible();
+                var canvasWindow = canvas.ownerDocument.defaultView || frame.contentWindow;
+                if (!canvasWindow || typeof canvasWindow.requestAnimationFrame !== 'function') {
+                  setTimeout(check, 900);
+                  return;
+                }
+                // 子窗口重载会取消上一帧的回调，保留低频重试，直到出现画面或页面被移除。
+                var retry = setTimeout(function() {
+                  retry = null;
+                  check();
+                }, 2500);
+                canvasWindow.requestAnimationFrame(function() {
+                  if (retry === null) return;
+                  clearTimeout(retry);
+                  retry = null;
+                  if (readySent || !frame.isConnected) return;
+                  if (!canvas.isConnected || loginNotified) {
+                    setTimeout(check, 500);
+                    return;
+                  }
+                  try {
+                    ctx.clearRect(0, 0, 8, 12);
+                    ctx.drawImage(canvas, 0, 0, 8, 12);
+                    var pixels = ctx.getImageData(0, 0, 8, 12).data;
+                  } catch (err) {
+                    // 游戏可能使用跨域纹理，浏览器会禁止读取像素，但此时画布已经实际参与绘制。
+                    if (err.name === 'SecurityError') {
+                      reportGameReady();
+                      return;
+                    }
+                    lastCanvas = null;
+                    console.warn('[BigHero] Paint probe failed', err.name);
+                    setTimeout(check, 900);
+                    return;
+                  }
+                  var bright = 0;
+                  for (var i = 0; i < pixels.length; i += 4) {
+                    if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 100 && pixels[i + 3] > 100) bright++;
+                  }
+                  hits = bright >= 12 ? hits + 1 : 0;
+                  if (hits >= 2) {
+                    reportGameReady();
+                    return;
+                  }
+                  setTimeout(check, hits ? 80 : 900);
+                });
+              };
+              setTimeout(check, 300);
+            };
             var fitObs = null;
             var fitPollId = 0;
-            var fitDebounceId = 0;
+            var fitRunning = false;
             var fitDoneCount = 0;
             var applyGameFit = function() {
+              if (fitRunning) return;
+              fitRunning = true;
+              try {
               if (typeof window.__bhPatchChildIframes === 'function') {
                 window.__bhPatchChildIframes();
               }
@@ -1202,8 +1692,10 @@ object GamePreloadScript {
                 return;
               }
               ensureFitStyle();
+              var newlyFitted = false;
               if (!iframe.classList.contains('__bh_game_iframe')) {
                 iframe.classList.add('__bh_game_iframe');
+                newlyFitted = true;
               }
               if (document.documentElement && !document.documentElement.classList.contains('__bh_game_active')) {
                 document.documentElement.classList.add('__bh_game_active');
@@ -1218,23 +1710,37 @@ object GamePreloadScript {
                 }
                 p = p.parentElement;
               }
+              watchFirstPaint(iframe);
+              if (newlyFitted) {
+                try {
+                  var fw = iframe.contentWindow;
+                  if (fw) {
+                    if (window.__bhTargetVw > 0 && window.__bhTargetVh > 0) {
+                      fw.postMessage({ __bhViewportW: window.__bhTargetVw, __bhViewportH: window.__bhTargetVh }, '*');
+                    }
+                    fw.dispatchEvent(new Event('resize'));
+                  }
+                } catch (_) {}
+              }
+              if (fitIsTopShell && window.__bhPendingStageVisible && typeof window.__bhReportStageVisible === 'function') {
+                window.__bhReportStageVisible();
+              }
               // Disconnect MutationObserver once fitted and stop polling after stabilization so idle JS stays asleep
               fitDoneCount++;
               if (fitDoneCount >= 3 && fitObs) {
                 try { fitObs.disconnect(); } catch (_) {}
                 fitObs = null;
               }
-              if (fitDoneCount >= 5 && fitPollId) {
+              if (fitDoneCount >= 5 && fitPollId && (!fitIsTopShell || readySent)) {
                 clearInterval(fitPollId);
                 fitPollId = 0;
               }
+              } finally {
+                fitRunning = false;
+              }
             };
             var scheduleGameFit = function() {
-              if (fitDebounceId) return;
-              fitDebounceId = setTimeout(function() {
-                fitDebounceId = 0;
-                applyGameFit();
-              }, 120);
+              applyGameFit();
             };
             ensureFitStyle();
             if (typeof MutationObserver !== 'undefined') {
@@ -1454,7 +1960,6 @@ object GamePreloadScript {
               var i32 = new Int32Array(ta.buffer, 0, 4);
               var hasReply = (i32[1] === 1);
               var replySlice = hasReply ? sliceActivePayload(ta.buffer) : null;
-              if (hasReply) i32[1] = 0;
 
               var deadline = (timeout === undefined || !isFinite(timeout)) ? Infinity : (Date.now() + Number(timeout));
               while (true) {
@@ -1465,6 +1970,8 @@ object GamePreloadScript {
                   + '&timeout=' + (remain | 0);
                 try {
                   var res = syncXhrBinary('POST', url, hasReply ? replySlice : null);
+                  // 回复视图与原缓冲区共享内存，必须在发送后、写入下一条请求前清除完成标志。
+                  if (hasReply) i32[1] = 0;
                   hasReply = false;
                   replySlice = null;
                   if (res.result === 'ok') {

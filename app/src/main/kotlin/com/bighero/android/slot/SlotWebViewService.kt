@@ -227,31 +227,34 @@ abstract class BaseSlotWebViewService : Service() {
     override fun updateThrottlePolicy(
       activeId: String?,
       inForeground: Boolean,
+      isScreenLocked: Boolean,
       bgFps: Int,
       offScreenFps: Int,
       renderScale: Float,
       skipGpu: Boolean,
       nativeSab: Boolean,
+      fullscreenMode: Boolean,
       clickingAccountIds: Array<out String>?,
       clickingMinFps: IntArray?,
     ) {
-      val clickFpsMap = buildMap {
-        if (clickingAccountIds != null && clickingMinFps != null) {
-          val n = minOf(clickingAccountIds.size, clickingMinFps.size)
-          for (i in 0 until n) {
-            put(clickingAccountIds[i], clickingMinFps[i])
-          }
+      val fpsMap = LinkedHashMap<String, Int>()
+      if (clickingAccountIds != null && clickingMinFps != null) {
+        val count = minOf(clickingAccountIds.size, clickingMinFps.size)
+        for (i in 0 until count) {
+          fpsMap[clickingAccountIds[i]] = clickingMinFps[i]
         }
       }
       webPool.updateThrottlePolicy(
         activeId = activeId,
         inForeground = inForeground,
+        isScreenLocked = isScreenLocked,
         bgFps = bgFps,
         offScreenFps = offScreenFps,
         scale = renderScale,
         skipGpu = skipGpu,
         nativeSab = nativeSab,
-        clickingMinFps = clickFpsMap,
+        fullscreenMode = fullscreenMode,
+        clickingMinFps = fpsMap,
       )
     }
 
@@ -261,8 +264,8 @@ abstract class BaseSlotWebViewService : Service() {
       ry: Float,
       offsetPx: Int,
       showRipple: Boolean,
-    ) {
-      webPool.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
+    ): Boolean {
+      return webPool.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
     }
 
     override fun clearRipple() {

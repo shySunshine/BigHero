@@ -3,6 +3,8 @@ package com.bighero.android.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -194,16 +196,37 @@ internal fun AccountsSheetContent(
         itemsIndexed(state.accounts, key = { _, a -> a.id }) { idx, acc ->
           val isActive = acc.id == state.activeAccountId
           val isRunning = state.runningAccountIds.contains(acc.id)
-          val isLoading = isRunning && loadStates[acc.id] == AccountLoadState.LOADING
+          val loadState = loadStates[acc.id]
+          val isLoading = isRunning && loadState?.isLoading == true
           val clickCount = clickerCounts[acc.id]
+          val cardColor by animateColorAsState(
+            targetValue = if (isActive) palette.accentSoft else palette.card,
+            animationSpec = tween(durationMillis = 180),
+            label = "accountCardColor",
+          )
+          val cardBorderColor by animateColorAsState(
+            targetValue = if (isActive) palette.primary else palette.border,
+            animationSpec = tween(durationMillis = 180),
+            label = "accountCardBorder",
+          )
+          val statusColor by animateColorAsState(
+            targetValue = when {
+              loadState == AccountLoadState.ERROR -> palette.danger
+              loadState == AccountLoadState.LOGIN || isLoading -> palette.primary
+              isRunning -> palette.green
+              else -> palette.muted
+            },
+            animationSpec = tween(durationMillis = 180),
+            label = "accountStatusColor",
+          )
 
           Surface(
             onClick = { onSelect(acc.id) },
             shape = RoundedCornerShape(13.dp),
-            color = if (isActive) palette.accentSoft else palette.card,
+            color = cardColor,
             border = BorderStroke(
               width = if (isActive) 1.5.dp else 1.dp,
-              color = if (isActive) palette.primary else palette.border,
+              color = cardBorderColor,
             ),
           ) {
             Row(
@@ -271,17 +294,15 @@ internal fun AccountsSheetContent(
                   LiveStatusDot(active = isRunning, size = 6.dp)
                   Text(
                     text = when {
+                      loadState == AccountLoadState.LOGIN -> "待登录"
+                      loadState == AccountLoadState.ERROR -> "加载失败"
                       isLoading -> "加载中..."
                       isRunning -> "运行中"
                       else -> "未启动"
                     },
                     fontSize = 11.5.sp,
                     fontWeight = if (isRunning) FontWeight.Medium else FontWeight.Normal,
-                    color = when {
-                      isLoading -> palette.primary
-                      isRunning -> palette.green
-                      else -> palette.muted
-                    },
+                    color = statusColor,
                   )
                   if (clickCount != null) {
                     Text(

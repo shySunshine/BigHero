@@ -1,6 +1,7 @@
 package com.bighero.android
 
 import android.app.Application
+import android.os.Process
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,13 +19,11 @@ import com.bighero.android.model.LoginTokenAccountMeta
 import com.bighero.android.model.LoginTokenPayload
 import com.bighero.android.service.KeepAliveService
 import com.bighero.android.slot.SlotAllocator
-import com.bighero.android.timer.ServerClockSync
-import com.bighero.android.timer.TimerScheduler
-import com.bighero.android.timer.TimerState
 import com.bighero.android.web.AccountRuntimeRouter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -65,7 +64,13 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   private val store = AppStore(application)
   private val diskDispatcher = Dispatchers.IO.limitedParallelism(1)
   val runtime = AccountRuntimeRouter(application)
-  private val clickerEngine = AutoClickerEngine(runtime)
+  private val clickerEngine = AutoClickerEngine(
+    dispatcher = runtime,
+    nanoTimeProvider = { SystemClock.elapsedRealtimeNanos() },
+    threadPrioritySetter = {
+      runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT) }
+    },
+  )
 
   private val _uiState = MutableStateFlow(BigHeroUiState())
   val uiState: StateFlow<BigHeroUiState> = _uiState.asStateFlow()
@@ -73,40 +78,21 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   private val _darkTheme = MutableStateFlow(false)
   val darkTheme: StateFlow<Boolean> = _darkTheme.asStateFlow()
 
-  // Decoupled & throttled click counts flow: avoids full-tree Compose recomposition & FGS IPC storms
-  private val _clickerCounts = MutableStateFlow<Map<String, Long>>(emptyMap())
-  val clickerCounts: StateFlow<Map<String, Long>> = _clickerCounts.asStateFlow()
+  // Decoupled & 200ms-snapshotted click counts & real-time CPS flows
+  val clickerCounts: StateFlow<Map<String, Long>> = clickerEngine.runningCounts
+  val clickerRates: StateFlow<Map<String, Double>> = clickerEngine.runningRates
 
   val accountLoadStates: StateFlow<Map<String, AccountLoadState>> = runtime.loadStates
 
-  private val timerScheduler = TimerScheduler(
-    workDispatcher = Dispatchers.Main.immediate,
-    onTriggerStart = { accountId, autoLockScreen ->
-      handleTimerTriggerStart(accountId, autoLockScreen)
-    },
-    onTriggerStop = { accountId ->
-      handleTimerTriggerStop(accountId)
-    },
-  )
-  val timerState: StateFlow<TimerState> = timerScheduler.state
-
-  private var appInForeground: Boolean = true
+  private var appInForeground = true
   private var startAllJob: Job? = null
-  private var timerLaunchJob: Job? = null
 
   init {
     viewModelScope.launch {
-      var lastEmitMs = 0L
       var lastKeys: Set<String> = emptySet()
       clickerEngine.runningCounts.collect { counts ->
         val keys = counts.keys
-        val keysChanged = keys != lastKeys
-        val now = SystemClock.elapsedRealtime()
-        if (keysChanged || now - lastEmitMs >= CLICK_COUNT_UI_THROTTLE_MS) {
-          lastEmitMs = now
-          _clickerCounts.value = counts
-        }
-        if (keysChanged) {
+        if (keys != lastKeys) {
           lastKeys = keys.toSet()
           _uiState.update { it.copy(clickingAccountIds = lastKeys) }
           syncThrottlePolicy()
@@ -121,10 +107,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       startAllJob = null
       crashedIds.forEach { clickerEngine.stop(it) }
       val crashedSet = crashedIds.toSet()
-      val timerTarget = timerScheduler.state.value.targetAccountId
-      if (timerScheduler.state.value.isActive && (timerTarget == null || crashedSet.contains(timerTarget))) {
-        timerScheduler.cancel(stopIfRunning = false)
-      }
       val activeId = _uiState.value.activeAccountId
       if (activeId != null && crashedSet.contains(activeId)) {
         runtime.clearRipple()
@@ -146,6 +128,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
 
     // Load persisted state off Main thread so cold start Activity.onCreate is never blocked by disk I/O
     viewModelScope.launch {
+      val version = async(Dispatchers.Default) { runtime.getSystemWebViewVersion() }
       val loaded = withContext(diskDispatcher) {
         val rawAccounts = store.loadAccounts()
         val (slottedAccounts, migrated) = SlotAllocator.ensureSlotsAssigned(rawAccounts)
@@ -160,7 +143,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       }
       val (accounts, clicker, settings) = loaded
       val firstId = accounts.firstOrNull()?.id
-      val wvVersion = withContext(Dispatchers.Default) { runtime.getSystemWebViewVersion() }
       val multiProfile = runtime.isMultiProfileSupported
       val multiProcess = runtime.isMultiProcessSupported
 
@@ -172,7 +154,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
         clickerConfig = clicker,
         settings = settings,
         darkTheme = settings.darkTheme,
-        webViewVersion = wvVersion,
+        webViewVersion = version.await(),
         multiProfileSupported = multiProfile,
         multiProcessSupported = multiProcess,
       )
@@ -181,17 +163,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       if (firstId != null) {
         startAccount(firstId)
       }
-      // Calibrate network/server clock quietly in background for exact second-precision timers
-      launch {
-        ServerClockSync.syncIfNeeded(settings.defaultUrl)
-      }
-    }
-  }
-
-  fun refreshServerClock() {
-    val url = _uiState.value.activeAccount?.url ?: _uiState.value.settings.defaultUrl
-    viewModelScope.launch {
-      ServerClockSync.syncIfNeeded(url)
     }
   }
 
@@ -248,111 +219,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     syncKeepAliveService()
   }
 
-  fun scheduleClickerTimer(
-    hour: Int,
-    minute: Int,
-    second: Int,
-    durationSeconds: Long,
-    autoLockScreen: Boolean,
-  ) {
-    val st = _uiState.value
-    val acc = st.activeAccount
-    if (acc == null) {
-      showToast("请先添加一个账号")
-      return
-    }
-    if (st.currentPreset.points.isEmpty()) {
-      showToast("请先设置点击位置后再定时启动")
-      return
-    }
-
-    val (_, isTomorrow) = timerScheduler.scheduleAtClockTime(
-      hour = hour,
-      minute = minute,
-      second = second,
-      durationSeconds = durationSeconds,
-      autoLockScreen = autoLockScreen,
-      accountId = acc.id,
-      accountName = acc.name,
-    )
-    val dayText = if (isTomorrow) "明日" else "今日"
-    val timeText = "%02d:%02d:%02d".format(
-      hour.coerceIn(0, 23),
-      minute.coerceIn(0, 59),
-      second.coerceIn(0, 59),
-    )
-    val durTip = TimerScheduler.formatDurationLabel(durationSeconds)
-    showToast("已定时：$dayText $timeText 启动连点（$durTip）")
-  }
-
-  fun startTimerNow() {
-    timerScheduler.startNow()
-  }
-
-  fun cancelTimer() {
-    timerLaunchJob?.cancel()
-    timerLaunchJob = null
-    timerScheduler.cancel(stopIfRunning = true)
-    showToast("已取消定时启动")
-  }
-
-  private fun handleTimerTriggerStart(
-    accountId: String?,
-    autoLockScreen: Boolean,
-  ): Boolean {
-    val st = _uiState.value
-    val targetId = accountId ?: st.activeAccountId ?: return false
-    if (!runtime.isRunning(targetId)) {
-      val targetAcc = st.accounts.find { it.id == targetId } ?: return false
-      timerLaunchJob?.cancel()
-      timerLaunchJob = viewModelScope.launch {
-        runtime.startAccount(targetAcc, st.settings.desktopMode, st.settings.multiProcessMode)
-        _uiState.update {
-          it.copy(
-            activeAccountId = targetId,
-            runningAccountIds = runtime.runningAccountIds(),
-          )
-        }
-        syncThrottlePolicy()
-        syncKeepAliveService()
-        // Wait for game WebGL canvas readiness before starting auto-clicks
-        runtime.awaitReady(targetId, timeoutMs = 15_000L)
-        val ts = timerScheduler.state.value
-        if (!ts.isActive || (ts.targetAccountId != null && ts.targetAccountId != targetId)) {
-          return@launch
-        }
-        if (runtime.isRunning(targetId)) {
-          startClickerForAccount(targetId)
-          if (autoLockScreen) setScreenLocked(true)
-        }
-      }
-      showToast("定时已到，正在启动账号并等待游戏就绪")
-      return true
-    }
-    val ok = startClickerForAccount(targetId)
-    if (ok) {
-      if (autoLockScreen) setScreenLocked(true)
-      showToast("定时已到，自动连点已开启")
-    }
-    return ok
-  }
-
-  private fun handleTimerTriggerStop(accountId: String?) {
-    val targetId = accountId ?: _uiState.value.activeAccountId
-    if (targetId != null) {
-      clickerEngine.stop(targetId)
-    } else {
-      clickerEngine.stopAll()
-    }
-    runtime.clearRipple()
-    showToast("定时结束，已自动停止连点")
-  }
-
-  private fun presetForAccount(cfg: ClickerConfig, accountId: String): ClickerPreset? {
-    val pid = cfg.accountPresets[accountId] ?: cfg.activePresetId
-    return cfg.presets.find { it.id == pid } ?: cfg.presets.firstOrNull()
-  }
-
   private fun minFpsForClickerInterval(intervalMs: Long): Int = when {
     intervalMs <= 35L -> 30
     intervalMs <= 100L -> 20
@@ -360,9 +226,13 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     else -> 8
   }
 
+  private fun presetForAccount(cfg: ClickerConfig, accountId: String): ClickerPreset? {
+    val pid = cfg.accountPresets[accountId] ?: cfg.activePresetId
+    return cfg.presets.find { it.id == pid } ?: cfg.presets.firstOrNull()
+  }
+
   private fun startClickerForAccount(id: String): Boolean {
-    // Pin this account's current preset in accountPresets so creating/switching presets on another
-    // account can never hijack or stop this account's running auto-clicker.
+    // 固定当前账号的方案，避免其他账号切换方案时改变点位。
     val st = _uiState.value
     if (!st.clickerConfig.accountPresets.containsKey(id)) {
       val resolvedPid = presetForAccount(st.clickerConfig, id)?.id ?: st.clickerConfig.activePresetId
@@ -390,9 +260,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
 
   private fun syncThrottlePolicy() {
     val st = _uiState.value
-    // When app black-screen lock mode is active, treat all accounts as power-saving background
-    // so only essential heartbeat & logic stay running to prevent disconnects.
-    val effectiveForeground = appInForeground && !st.isScreenLocked
     val clickingMinFps = buildMap {
       for (accId in st.clickingAccountIds) {
         val iv = presetForAccount(st.clickerConfig, accId)?.intervalMs ?: 300L
@@ -401,25 +268,29 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     }
     runtime.updateThrottlePolicy(
       activeId = st.activeAccountId,
-      inForeground = effectiveForeground,
+      inForeground = appInForeground,
+      isScreenLocked = st.isScreenLocked,
       bgFps = st.settings.backgroundFps,
       offScreenFps = st.settings.screenOffFps,
       scale = st.settings.renderScale,
       skipGpu = st.settings.backgroundSkipGpu || st.isScreenLocked,
       nativeSab = st.settings.nativeSabMode,
+      fullscreenMode = st.settings.fullscreenMode,
       clickingMinFps = clickingMinFps,
     )
   }
 
   fun selectAccount(accountId: String) {
     _uiState.value.accounts.find { it.id == accountId } ?: return
-    runtime.clearRipple()
-    _uiState.update { it.copy(activeAccountId = accountId, isPickingPoints = false) }
+    if (accountId != _uiState.value.activeAccountId) {
+      runtime.clearRipple()
+    }
     if (!runtime.isRunning(accountId)) {
       startAccount(accountId)
-    } else {
-      syncThrottlePolicy()
+      return
     }
+    _uiState.update { it.copy(activeAccountId = accountId, isPickingPoints = false) }
+    syncThrottlePolicy()
   }
 
   fun startAccount(accountId: String) {
@@ -434,6 +305,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       _uiState.update {
         it.copy(
           activeAccountId = accountId,
+          isPickingPoints = false,
           runningAccountIds = runtime.runningAccountIds(),
         )
       }
@@ -473,7 +345,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
           }
           runtime.startAccount(acc, latest.settings.desktopMode, latest.settings.multiProcessMode)
           val running = runtime.runningAccountIds()
-          val nextActive = latest.activeAccountId?.takeIf { running.contains(it) } ?: acc.id
+          val nextActive = _uiState.value.activeAccountId?.takeIf { running.contains(it) } ?: acc.id
           _uiState.update {
             it.copy(
               activeAccountId = nextActive,
@@ -501,13 +373,10 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   fun stopAccount(accountId: String) {
     startAllJob?.cancel()
     startAllJob = null
-    if (timerScheduler.state.value.isActive && timerScheduler.state.value.targetAccountId == accountId) {
-      timerLaunchJob?.cancel()
-      timerLaunchJob = null
-      timerScheduler.cancel(stopIfRunning = false)
-    }
     clickerEngine.stop(accountId)
-    runtime.clearRipple()
+    if (accountId == _uiState.value.activeAccountId) {
+      runtime.clearRipple()
+    }
     runtime.stopAccount(accountId)
     val remainingRunning = runtime.runningAccountIds()
     _uiState.update {
@@ -533,10 +402,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     val st = _uiState.value
     val id = st.activeAccountId ?: return
     val acc = st.accounts.find { it.id == id } ?: return
-    // Hard-recreate WebView instance so even a stuck renderer / frozen iframe / leaked Wasm heap recovers 100% cleanly
-    if (timerScheduler.state.value.isActive && timerScheduler.state.value.targetAccountId == id) {
-      timerScheduler.cancel(stopIfRunning = false)
-    }
     clickerEngine.stop(id)
     runtime.clearRipple()
     viewModelScope.launch {
@@ -583,10 +448,10 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   fun deleteAccount(accountId: String) {
     startAllJob?.cancel()
     startAllJob = null
-    if (timerScheduler.state.value.isActive && timerScheduler.state.value.targetAccountId == accountId) {
-      timerScheduler.cancel(stopIfRunning = false)
-    }
     clickerEngine.stop(accountId)
+    if (_uiState.value.activeAccountId == accountId) {
+      runtime.clearRipple()
+    }
     val st = _uiState.value
     val targetAcc = st.accounts.find { it.id == accountId }
     runtime.stopAccount(accountId)
@@ -613,6 +478,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
         runningAccountIds = runtime.runningAccountIds(),
       )
     }
+    syncThrottlePolicy()
     syncKeepAliveService()
     showToast("账号已删除")
   }
@@ -719,30 +585,18 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   }
 
   // ---------- Auto-Clicker Controls ----------
-  fun toggleClickerForActive() {
-    val id = _uiState.value.activeAccountId ?: return
-    // Only cancel an active scheduled timer when manually toggling that SAME target account,
-    // so toggling Account B never cancels Account A's waiting timer or running stop-countdown.
-    val ts = timerScheduler.state.value
-    if (ts.isActive && (ts.targetAccountId == null || ts.targetAccountId == id)) {
-      timerLaunchJob?.cancel()
-      timerLaunchJob = null
-      timerScheduler.cancel(stopIfRunning = false)
-    }
+  /** 仅在本次操作成功启动连点时返回 true，停止或启动失败时保留操作面板。 */
+  fun toggleClickerForActive(): Boolean {
+    val id = _uiState.value.activeAccountId ?: return false
     if (clickerEngine.isRunning(id)) {
       clickerEngine.stop(id)
       runtime.clearRipple()
-    } else {
-      startClickerForAccount(id)
+      return false
     }
+    return startClickerForAccount(id)
   }
 
   fun stopAllClickers() {
-    timerLaunchJob?.cancel()
-    timerLaunchJob = null
-    if (timerScheduler.state.value.isActive) {
-      timerScheduler.cancel(stopIfRunning = false)
-    }
     clickerEngine.stopAll()
     runtime.clearRipple()
     showToast("已停止全部连点")
@@ -751,13 +605,12 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   fun setPickingPoints(active: Boolean) {
     val id = _uiState.value.activeAccountId
     if (active && (id == null || !runtime.isRunning(id))) {
-      showToast("请先启动当前账号后再选点")
+      showToast("请先启动该账号后再选点")
       return
     }
     if (active && id != null && clickerEngine.isRunning(id)) {
       clickerEngine.stop(id)
       runtime.clearRipple()
-      showToast("选点期间已暂停当前账号连点")
     }
     _uiState.update { it.copy(isPickingPoints = active) }
   }
@@ -797,8 +650,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     }
     st.activeAccountId?.let { preserved[it] = presetId }
     val nextCfg = st.clickerConfig.copy(activePresetId = presetId, accountPresets = preserved)
-    saveClickerConfigAsync(nextCfg)
-    _uiState.update { it.copy(clickerConfig = nextCfg) }
+    applyClickerConfig(nextCfg)
   }
 
   fun createPreset(name: String) {
@@ -820,8 +672,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       activePresetId = p.id,
       accountPresets = preserved,
     )
-    saveClickerConfigAsync(nextCfg)
-    _uiState.update { it.copy(clickerConfig = nextCfg) }
+    applyClickerConfig(nextCfg)
   }
 
   fun renameCurrentPreset(name: String) {
@@ -846,12 +697,16 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       activePresetId = remain.first().id,
       accountPresets = cleanedMappings,
     )
-    saveClickerConfigAsync(nextCfg)
-    _uiState.update { it.copy(clickerConfig = nextCfg) }
+    applyClickerConfig(nextCfg)
   }
 
-  fun updatePresetParams(intervalMs: Long, jitterPct: Int, offsetPx: Int) {
-    val cur = _uiState.value.currentPreset
+  fun updatePresetParams(
+    intervalMs: Long,
+    jitterPct: Int,
+    offsetPx: Int,
+    presetId: String = _uiState.value.currentPreset.id,
+  ) {
+    val cur = _uiState.value.clickerConfig.presets.find { it.id == presetId } ?: return
     val sanitized = cur.copy(
       intervalMs = intervalMs.coerceIn(1L, 60000L),
       jitterPct = jitterPct.coerceIn(0, 50),
@@ -866,8 +721,7 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
 
   fun setShowRipple(enabled: Boolean) {
     val nextCfg = _uiState.value.clickerConfig.copy(showRipple = enabled)
-    saveClickerConfigAsync(nextCfg)
-    _uiState.update { it.copy(clickerConfig = nextCfg) }
+    applyClickerConfig(nextCfg)
   }
 
   fun updateSettings(next: AppSettings) {
@@ -890,12 +744,16 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
     }
   }
 
+  private fun applyClickerConfig(config: ClickerConfig) {
+    saveClickerConfigAsync(config)
+    _uiState.update { it.copy(clickerConfig = config) }
+  }
+
   private fun updatePreset(updated: ClickerPreset) {
     val st = _uiState.value
     val nextPresets = st.clickerConfig.presets.map { if (it.id == updated.id) updated else it }
     val nextCfg = st.clickerConfig.copy(presets = nextPresets)
-    saveClickerConfigAsync(nextCfg)
-    _uiState.update { it.copy(clickerConfig = nextCfg) }
+    applyClickerConfig(nextCfg)
   }
 
   private fun syncKeepAliveService() {
@@ -912,9 +770,6 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
   override fun onCleared() {
     startAllJob?.cancel()
     startAllJob = null
-    timerLaunchJob?.cancel()
-    timerLaunchJob = null
-    timerScheduler.shutdown()
     clickerEngine.shutdown()
     runtime.shutdown()
     KeepAliveService.sync(
@@ -925,9 +780,5 @@ class BigHeroViewModel(application: Application) : AndroidViewModel(application)
       inBackground = false,
     )
     super.onCleared()
-  }
-
-  companion object {
-    private const val CLICK_COUNT_UI_THROTTLE_MS = 200L
   }
 }

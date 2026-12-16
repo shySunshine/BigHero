@@ -45,7 +45,13 @@ data class ClickerConfig(
 enum class AccountLoadState {
   IDLE,
   LOADING,
+  ENTERING,
   READY,
+  LOGIN,
+  DELAYED,
+  ERROR;
+
+  val isLoading: Boolean get() = this == LOADING || this == ENTERING || this == DELAYED
 }
 
 @Serializable
@@ -54,6 +60,8 @@ data class AppSettings(
   val maxConcurrent: Int = 3,
   val keepAliveEnabled: Boolean = true,
   val desktopMode: Boolean = true,
+  // 全屏游戏模式：隐藏系统栏并将工具栏收起为可拖动悬浮按钮
+  val fullscreenMode: Boolean = true,
   val darkTheme: Boolean = false,
   val backgroundFps: Int = 5,
   // 渲染倍率（devicePixelRatio 上限）：0 = 原生超清；1.5 = 均衡省电（默认）；1.0 = 极致省电

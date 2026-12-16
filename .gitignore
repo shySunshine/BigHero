@@ -2,6 +2,7 @@
 *.keystore
 keystore.properties
 .gradle/
+.kotlin/
 build/
 app/build/
 local.properties

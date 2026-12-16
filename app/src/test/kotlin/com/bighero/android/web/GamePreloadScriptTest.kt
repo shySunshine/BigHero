@@ -45,6 +45,64 @@ class GamePreloadScriptTest {
     assertTrue(script.contains("touch-action: none !important"))
     // Background tickWorker supports higher clicking floor FPS (> 5fps)
     assertTrue(script.contains("Math.max(16, Math.round(1000 / bgFps))"))
+    // Fixed-ratio canvas scaling + accurate offsetX/offsetY touch scaling
+    val normalized = script.replace(Regex("\\s+"), " ")
+    assertTrue(script.contains("cw.__bhSyncCanvasAspect = syncCanvasAspect;"))
+    assertTrue(script.contains("var vw = (doc.documentElement && doc.documentElement.clientWidth) || cw.innerWidth || 0;"))
+    assertTrue(script.contains("var vh = (doc.documentElement && doc.documentElement.clientHeight) || cw.innerHeight || 0;"))
+    assertTrue(normalized.contains("if (viewRatio < canvasRatio) { targetW = vw; targetH = vw / canvasRatio;"))
+    assertTrue(normalized.contains("} else { targetH = vh; targetW = vh * canvasRatio;"))
+    assertTrue(script.contains("get: function() { return screenViewportWidth(); }"))
+    assertTrue(script.contains("get: function() { return screenViewportHeight(); }"))
+    assertFalse(script.contains("3.4vw"))
+    assertFalse(script.contains("box-reflect"))
+    assertTrue(script.contains("attributeFilter: ['width', 'height']"))
+    assertFalse(script.contains("attributeFilter: ['width', 'height', 'style']"))
+    assertTrue(script.contains("Math.abs(actual - target) < 0.5"))
+    assertFalse(script.contains("resObs.observe(curEl)"))
+    assertTrue(script.contains("var expectedWidth = gameAspect > 0 ? Math.min(frameWidth, frameHeight * gameAspect) : 0;"))
+    assertTrue(script.contains("var expectedHeight = gameAspect > 0 ? Math.min(frameHeight, frameWidth / gameAspect) : 0;"))
+    assertTrue(script.contains("if (prop === 'offsetX') return target.offsetX * sc.sx;"))
+    assertTrue(script.contains("type: 'stage_ready'"))
+  }
+
+  @Test
+  fun build_watchFirstPaintClearsRetryBeforeProbeAndChecksRafBeforeSchedulingRetry() {
+    val script = GamePreloadScript.build(18080, "test")
+    val probe = script.substringAfter("var watchFirstPaint = function(frame)").substringBefore("var fitObs = null;")
+    val rafGuard = probe.indexOf("typeof canvasWindow.requestAnimationFrame !== 'function'")
+    val retryDecl = probe.indexOf("var retry = setTimeout")
+    val rafEntry = probe.indexOf("canvasWindow.requestAnimationFrame(function()")
+    val clearRetry = probe.indexOf("clearTimeout(retry);", startIndex = rafEntry)
+    val drawImage = probe.indexOf("ctx.drawImage(canvas", startIndex = rafEntry)
+
+    assertTrue(rafGuard in 0 until retryDecl)
+    assertTrue(clearRetry in rafEntry until drawImage)
+    assertFalse(probe.contains("if (err.name !== 'SecurityError')"))
+  }
+
+  @Test
+  fun build_packageFetchWrapperGuardsNonGetOrBodyRequestsAndReusesConstructedRequest() {
+    val script = GamePreloadScript.build(18080, "test")
+    val wrapper = script.substringAfter("window.fetch = function(input, init)").substringBefore("var ensureNoZoomViewport")
+
+    assertTrue(wrapper.contains("var hasBody ="))
+    assertTrue(wrapper.contains("String(rawMethod).toUpperCase() === 'GET' && !hasBody"))
+    assertTrue(wrapper.contains("try { req = new Request(input, init); } catch (_) {}"))
+    assertTrue(wrapper.contains("return fetchPackage(url, req);"))
+    assertTrue(wrapper.contains("return originalFetch(req);"))
+  }
+
+  @Test
+  fun build_preservesWorkerReplyFlagUntilSentAndResetsItBeforeNextRequest() {
+    val script = GamePreloadScript.build(18080, "test")
+    val wait = script.substringAfterLast("wait: function(ta, idx, expected, timeout)")
+    val send = wait.indexOf("syncXhrBinary('POST', url, hasReply ? replySlice : null)")
+    val reset = wait.indexOf("i32[1] = 0")
+    val receive = wait.indexOf("copyBytesInto(ta.buffer, res.bytes)")
+
+    // 回复使用共享内存视图，提前清零会使主线程把成功的文件查询误判为超时。
+    assertTrue(send >= 0 && send < reset && reset < receive)
   }
 
   @Test
@@ -54,5 +112,11 @@ class GamePreloadScriptTest {
 
     val negScript = GamePreloadScript.build(1234, "tok", -1f)
     assertTrue(negScript.contains("var renderScale = 0.0;"))
+
+    val fsScript = GamePreloadScript.build(1234, "tok", 1.5f, fullscreenCssWidth = 411, fullscreenCssHeight = 915)
+    assertTrue(fsScript.contains("var targetVw = 411;"))
+    assertTrue(fsScript.contains("var targetVh = 915;"))
+    assertTrue(fsScript.contains("window.__bhSetViewportSize = function(w, h)"))
+    assertTrue(fsScript.contains("html:not(.__bh_login_open) iframe#game-iframe"))
   }
 }

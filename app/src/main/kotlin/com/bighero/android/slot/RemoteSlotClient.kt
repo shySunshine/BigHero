@@ -155,24 +155,37 @@ class RemoteSlotClient(
   fun updateThrottlePolicy(
     activeId: String?,
     inForeground: Boolean,
+    isScreenLocked: Boolean = false,
     bgFps: Int,
     offScreenFps: Int,
     renderScale: Float,
     skipGpu: Boolean,
     nativeSab: Boolean,
+    fullscreenMode: Boolean,
     clickingMinFps: Map<String, Int> = emptyMap(),
   ) {
     val svc = service ?: return
     val ids = clickingMinFps.keys.toTypedArray()
-    val fpsArr = IntArray(ids.size) { idx -> clickingMinFps[ids[idx]] ?: 0 }
+    val fpsArr = IntArray(ids.size) { clickingMinFps[ids[it]] ?: 0 }
     runCatching {
-      svc.updateThrottlePolicy(activeId, inForeground, bgFps, offScreenFps, renderScale, skipGpu, nativeSab, ids, fpsArr)
-    }
+      svc.updateThrottlePolicy(activeId, inForeground, isScreenLocked, bgFps, offScreenFps, renderScale, skipGpu, nativeSab, fullscreenMode, ids, fpsArr)
+    }.onFailure { Log.w(TAG, "Failed to update slot policy", it) }
   }
 
-  fun dispatchClick(accountId: String, rx: Float, ry: Float, offsetPx: Int, showRipple: Boolean) {
-    val svc = service ?: return
-    runCatching { svc.dispatchClick(accountId, rx, ry, offsetPx, showRipple) }
+  fun dispatchClick(
+    accountId: String,
+    rx: Float,
+    ry: Float,
+    offsetPx: Int,
+    showRipple: Boolean,
+  ): Boolean {
+    val svc = service ?: return false
+    return try {
+      svc.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
+    } catch (e: android.os.RemoteException) {
+      Log.w(TAG, "Click dispatch failed", e)
+      false
+    }
   }
 
   fun clearRipple() {

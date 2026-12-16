@@ -88,6 +88,11 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
 
   override fun isRunning(accountId: String): Boolean = activeSlotByAccount.containsKey(accountId)
 
+  fun isViewVisible(accountId: String): Boolean {
+    val slot = activeSlotByAccount[accountId] ?: return false
+    return if (slot == 0) localPool.isViewVisible(accountId) else attachedRemoteSlot == slot
+  }
+
   fun isRemoteRunning(accountId: String): Boolean = (activeSlotByAccount[accountId] ?: 0) > 0
 
   fun runningSlotOf(accountId: String): Int? = activeSlotByAccount[accountId]
@@ -130,7 +135,7 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
             remoteReadyDeferreds.remove(id)?.complete(Unit)
           }
           _loadStates.update { it - affectedIds.toSet() }
-          onAccountsCrashed?.invoke(affectedIds)
+          scope.launch { onAccountsCrashed?.invoke(affectedIds) }
         },
       )
     }
@@ -231,32 +236,38 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
   fun updateThrottlePolicy(
     activeId: String?,
     inForeground: Boolean,
+    isScreenLocked: Boolean = false,
     bgFps: Int,
     offScreenFps: Int,
     scale: Float,
     skipGpu: Boolean,
     nativeSab: Boolean,
+    fullscreenMode: Boolean = true,
     clickingMinFps: Map<String, Int> = emptyMap(),
   ) {
     localPool.updateThrottlePolicy(
       activeId = activeId,
       inForeground = inForeground,
+      isScreenLocked = isScreenLocked,
       bgFps = bgFps,
       offScreenFps = offScreenFps,
       scale = scale,
       skipGpu = skipGpu,
       nativeSab = nativeSab,
+      fullscreenMode = fullscreenMode,
       clickingMinFps = clickingMinFps,
     )
     for ((_, client) in remoteClients) {
       client.updateThrottlePolicy(
         activeId = activeId,
         inForeground = inForeground,
+        isScreenLocked = isScreenLocked,
         bgFps = bgFps,
         offScreenFps = offScreenFps,
         renderScale = scale,
         skipGpu = skipGpu,
         nativeSab = nativeSab,
+        fullscreenMode = fullscreenMode,
         clickingMinFps = clickingMinFps,
       )
     }
@@ -268,12 +279,12 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
     ry: Float,
     offsetPx: Int,
     showRipple: Boolean,
-  ) {
-    val slot = activeSlotByAccount[accountId] ?: return
-    if (slot == 0) {
+  ): Boolean {
+    val slot = activeSlotByAccount[accountId] ?: return false
+    return if (slot == 0) {
       localPool.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
     } else {
-      remoteClients[slot]?.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
+      remoteClients[slot]?.dispatchClick(accountId, rx, ry, offsetPx, showRipple) ?: false
     }
   }
 
@@ -311,8 +322,10 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
     if (prevSlot != null && prevSlot != slot) {
       remoteClients[prevSlot]?.detachSurface()
     }
-    attachedRemoteSlot = slot
-    return remoteClients[slot]?.attachSurface(accountId, hostToken, displayId, width, height)
+    attachedRemoteSlot = null
+    val surface = remoteClients[slot]?.attachSurface(accountId, hostToken, displayId, width, height)
+    if (surface != null) attachedRemoteSlot = slot
+    return surface
   }
 
   fun resizeRemoteSurface(accountId: String, width: Int, height: Int) {

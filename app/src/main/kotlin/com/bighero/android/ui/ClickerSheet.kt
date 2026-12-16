@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,13 +13,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,43 +30,34 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Timer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.launch
-import kotlin.math.abs
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -76,37 +65,26 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bighero.android.BigHeroUiState
-import com.bighero.android.timer.ServerClockSync
-import com.bighero.android.timer.TimerPhase
-import com.bighero.android.timer.TimerScheduler
-import com.bighero.android.timer.TimerState
 import com.bighero.android.ui.theme.BigHeroTheme
-import java.time.format.DateTimeFormatter
 
 private enum class PresetEditMode { Create, Rename }
-
-private val CLOCK_24H_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
 @Composable
 internal fun ClickerSheetContent(
   state: BigHeroUiState,
   clickerCountsFlow: StateFlow<Map<String, Long>>,
-  timerStateFlow: StateFlow<TimerState>,
+  clickerRatesFlow: StateFlow<Map<String, Double>>,
   onToggle: () -> Unit,
   onStopAll: () -> Unit,
-  onScheduleTimer: (hour: Int, minute: Int, second: Int, durationSeconds: Long, autoLockScreen: Boolean) -> Unit,
-  onStartTimerNow: () -> Unit,
-  onCancelTimer: () -> Unit,
   onSelectPreset: (String) -> Unit,
   onCreatePreset: (String) -> Unit,
   onRenamePreset: (String) -> Unit,
   onDeletePreset: () -> Unit,
-  onUpdateParams: (Long, Int, Int) -> Unit,
+  onUpdateParams: (Long, Int, Int, String) -> Unit,
   onToggleRipple: (Boolean) -> Unit,
   onBeginPick: () -> Unit,
   onDeletePoint: (String) -> Unit,
@@ -114,27 +92,13 @@ internal fun ClickerSheetContent(
 ) {
   val palette = BigHeroTheme.palette
   val clickerCounts by clickerCountsFlow.collectAsStateWithLifecycle()
-  val timerState by timerStateFlow.collectAsStateWithLifecycle()
+  val clickerRates by clickerRatesFlow.collectAsStateWithLifecycle()
   val activeAcc = state.activeAccount
   val isAccRunning = activeAcc != null && state.runningAccountIds.contains(activeAcc.id)
   val isRunning = activeAcc != null && state.clickingAccountIds.contains(activeAcc.id)
   val clickCount = activeAcc?.let { clickerCounts[it.id] } ?: 0L
+  val clickRate = activeAcc?.let { clickerRates[it.id] } ?: 0.0
   val preset = state.currentPreset
-
-  var showTimerDialog by remember { mutableStateOf(false) }
-  val isClockSynced by ServerClockSync.isSynced.collectAsStateWithLifecycle()
-  var currentClockText by remember { mutableStateOf(ServerClockSync.nowLocalDateTime().format(CLOCK_24H_FMT)) }
-  LaunchedEffect(Unit) {
-    // Trigger quiet background calibration when opening Clicker sheet (throttled to 5 min)
-    ServerClockSync.syncIfNeeded(state.activeAccount?.url ?: state.settings.defaultUrl)
-  }
-  LaunchedEffect(Unit) {
-    // Wake up right after each whole-second boundary (+8ms) to eliminate 0-999ms visual lag
-    while (true) {
-      currentClockText = ServerClockSync.nowLocalDateTime().format(CLOCK_24H_FMT)
-      delay(ServerClockSync.msUntilNextSecond())
-    }
-  }
 
   var intervalText by remember(preset.id) { mutableStateOf(preset.intervalMs.toString()) }
   var jitterText by remember(preset.id) { mutableStateOf(preset.jitterPct.toString()) }
@@ -150,7 +114,7 @@ internal fun ClickerSheetContent(
     val jt = if (jtStr.isEmpty()) 0 else (jtStr.toIntOrNull() ?: fallback.jitterPct)
     val of = if (ofStr.isEmpty()) 0 else (ofStr.toIntOrNull() ?: fallback.offsetPx)
     if (iv != fallback.intervalMs || jt != fallback.jitterPct || of != fallback.offsetPx) {
-      onUpdateParams(iv, jt, of)
+      onUpdateParams(iv, jt, of, fallback.id)
     }
   }
 
@@ -162,7 +126,9 @@ internal fun ClickerSheetContent(
   }
   DisposableEffect(preset.id) {
     onDispose {
-      commitParamsNow(latestInterval, latestJitter, latestOffset, latestPreset)
+      if (latestPreset.id == preset.id) {
+        commitParamsNow(latestInterval, latestJitter, latestOffset, latestPreset)
+      }
     }
   }
 
@@ -180,7 +146,10 @@ internal fun ClickerSheetContent(
     val clean = presetDraftName.trim()
     if (clean.isEmpty()) return
     when (presetEditMode) {
-      PresetEditMode.Create -> onCreatePreset(clean)
+      PresetEditMode.Create -> {
+        commitParamsNow(intervalText, jitterText, offsetText, latestPreset)
+        onCreatePreset(clean)
+      }
       PresetEditMode.Rename -> onRenamePreset(clean)
       null -> Unit
     }
@@ -196,270 +165,85 @@ internal fun ClickerSheetContent(
       .padding(horizontal = 16.dp, vertical = 4.dp),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
-    // 0. Live 24-hour clock banner at the very top of Auto-Clicker (HH:mm:ss)
-    Surface(
-      shape = RoundedCornerShape(12.dp),
-      color = palette.subtle,
-      border = BorderStroke(1.dp, palette.borderSubtle),
-      modifier = Modifier.fillMaxWidth(),
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(20.dp))
+        .background(Brush.linearGradient(listOf(palette.primary.copy(alpha = 0.84f), palette.primary)))
+        .padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
       Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 12.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Schedule,
-            contentDescription = null,
-            tint = palette.primary,
-            modifier = Modifier.size(16.dp),
-          )
+        Column(Modifier.weight(1f)) {
           Text(
-            text = if (isClockSynced) "当前时间 · 已校时" else "当前时间",
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = palette.secondary,
-          )
-        }
-        Text(
-          text = currentClockText,
-          fontFamily = FontFamily.Monospace,
-          fontSize = 16.sp,
-          fontWeight = FontWeight.Bold,
-          color = palette.ink,
-          modifier = Modifier.testTag("clicker_live_clock"),
-        )
-      }
-    }
-
-    // 1. Account & Live Status Card
-    Surface(
-      shape = RoundedCornerShape(13.dp),
-      color = palette.card,
-      border = BorderStroke(1.dp, palette.border),
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column(
-        modifier = Modifier.padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Text(
-            text = activeAcc?.name ?: "未选择账号",
-            fontSize = 15.sp,
+            activeAcc?.name ?: "未选择账号",
             fontWeight = FontWeight.SemiBold,
-            color = palette.ink,
+            color = palette.onPrimary,
+            fontSize = 18.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
           )
-          Spacer(Modifier.width(8.dp))
-          Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = if (isRunning) palette.greenSoft else palette.subtle,
-            border = BorderStroke(1.dp, if (isRunning) palette.greenBorder else palette.border),
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              LiveStatusDot(active = isRunning, size = 6.5.dp)
-              Text(
-                text = if (isRunning) "运行中 · $clickCount 次" else "未运行",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (isRunning) palette.green else palette.secondary,
-              )
-            }
-          }
-        }
-
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          Button(
-            onClick = onToggle,
-            enabled = isAccRunning,
-            colors = ButtonDefaults.buttonColors(
-              containerColor = if (isRunning) palette.dangerSolid else palette.primary,
-              contentColor = if (isRunning) MaterialTheme.colorScheme.onError else palette.onPrimary,
-            ),
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier
-              .weight(1f)
-              .height(44.dp)
-              .testTag("clicker_toggle_btn"),
-          ) {
-            Icon(
-              imageVector = if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(5.dp))
-            Text(
-              text = if (isRunning) "停止" else "启动",
-              fontSize = 14.sp,
-              fontWeight = FontWeight.SemiBold,
-            )
-          }
-
-          OutlinedButton(
-            onClick = { showTimerDialog = true },
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(
-              1.dp,
-              if (timerState.isActive) palette.greenBorder else palette.accentBorder,
-            ),
-            modifier = Modifier
-              .height(44.dp)
-              .testTag("clicker_timer_btn"),
-            contentPadding = PaddingValues(horizontal = 13.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.Timer,
-              contentDescription = null,
-              tint = if (timerState.isActive) palette.green else palette.primary,
-              modifier = Modifier.size(17.dp),
-            )
-            Spacer(Modifier.width(4.dp))
-            Text(
-              text = "定时启动",
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = if (timerState.isActive) palette.green else palette.primary,
-            )
-          }
-
-          val otherClickingNames = state.accounts
-            .filter { it.id != activeAcc?.id && state.clickingAccountIds.contains(it.id) }
-            .map { it.name }
-
-          if (state.clickingAccountIds.size > 1 || otherClickingNames.isNotEmpty()) {
-            OutlinedButton(
-              onClick = onStopAll,
-              shape = RoundedCornerShape(10.dp),
-              border = BorderStroke(1.dp, palette.border),
-              modifier = Modifier.height(44.dp),
-              contentPadding = PaddingValues(horizontal = 10.dp),
-            ) {
-              Text("全停", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.ink)
-            }
-          }
-        }
-
-        val otherClickingLabels = state.accounts
-          .filter { it.id != activeAcc?.id && state.clickingAccountIds.contains(it.id) }
-          .map { it.name }
-        if (otherClickingLabels.isNotEmpty()) {
           Text(
-            text = "后台连点中：${otherClickingLabels.joinToString("、")}",
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            color = palette.green,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            when {
+              isRunning -> "已提交 $clickCount 次 · ${"%.1f".format(clickRate)} 次/秒"
+              !isAccRunning -> "请先启动账号"
+              preset.points.isEmpty() -> "请先在游戏画面选点"
+              else -> "${preset.points.size} 个点位 · 支持多号独立连点"
+            },
+            color = palette.onPrimary.copy(alpha = 0.78f),
+            fontSize = 12.sp,
           )
         }
-
-        // Scheduled timer live countdown strip inside Clicker card
-        if (timerState.isActive) {
-          Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = palette.greenSoft,
-            border = BorderStroke(1.dp, palette.greenBorder),
-            modifier = Modifier
-              .fillMaxWidth()
-              .testTag("clicker_timer_status_card"),
-          ) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-              ) {
-                val targetPrefix = if (
-                  timerState.targetAccountName.isNotBlank() &&
-                  timerState.targetAccountId != null &&
-                  timerState.targetAccountId != activeAcc?.id
-                ) {
-                  "${timerState.targetAccountName} · "
-                } else {
-                  ""
-                }
-                val titleText = if (timerState.phase == TimerPhase.WAITING) {
-                  "${targetPrefix}将于 ${timerState.targetClockLabel} 启动"
-                } else {
-                  "${targetPrefix}定时运行中"
-                }
-                val subText = if (timerState.phase == TimerPhase.RUNNING && timerState.durationSeconds <= 0L) {
-                  "持续运行中"
-                } else {
-                  val prefix = if (timerState.phase == TimerPhase.WAITING) "距启动 " else "剩余 "
-                  prefix + TimerScheduler.formatCountdown(timerState.remainingSec)
-                }
-                Text(
-                  text = titleText,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.SemiBold,
-                  color = palette.ink,
-                )
-                Text(
-                  text = subText,
-                  fontFamily = FontFamily.Monospace,
-                  fontSize = 12.sp,
-                  fontWeight = FontWeight.Bold,
-                  color = palette.green,
-                  modifier = Modifier.testTag("clicker_timer_countdown"),
-                )
-              }
-              Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (timerState.phase == TimerPhase.WAITING) {
-                  TextButton(
-                    onClick = onStartTimerNow,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.testTag("clicker_timer_start_now_btn"),
-                  ) {
-                    Text("立即", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primary)
-                  }
-                }
-                TextButton(
-                  onClick = onCancelTimer,
-                  contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                  modifier = Modifier.testTag("clicker_timer_cancel_btn"),
-                ) {
-                  Text(
-                    text = if (timerState.phase == TimerPhase.WAITING) "取消" else "结束",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = palette.danger,
-                  )
-                }
-              }
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Button(
+          onClick = {
+            if (!isRunning) {
+              commitParamsNow(intervalText, jitterText, offsetText, latestPreset)
             }
+            onToggle()
+          },
+          enabled = isAccRunning && (isRunning || preset.points.isNotEmpty()),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = if (isRunning) palette.dangerSolid else palette.onPrimary,
+            contentColor = if (isRunning) Color.White else palette.primary,
+            disabledContainerColor = palette.onPrimary.copy(alpha = 0.16f),
+            disabledContentColor = palette.onPrimary.copy(alpha = 0.65f),
+          ),
+          shape = RoundedCornerShape(13.dp),
+          contentPadding = PaddingValues(horizontal = 8.dp),
+          modifier = Modifier.weight(1f).height(48.dp).testTag("clicker_toggle_btn"),
+        ) {
+          Icon(if (isRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow, null, Modifier.size(21.dp))
+          Spacer(Modifier.width(5.dp))
+          Text(if (isRunning) "停止" else "立即启动", fontWeight = FontWeight.SemiBold)
+        }
+        val otherClickingCount = state.clickingAccountIds.count { it != activeAcc?.id }
+        if (otherClickingCount > 0) {
+          OutlinedButton(
+            onClick = onStopAll,
+            colors = ButtonDefaults.outlinedButtonColors(
+              contentColor = palette.onPrimary,
+            ),
+            shape = RoundedCornerShape(13.dp),
+            border = BorderStroke(1.dp, palette.onPrimary.copy(alpha = 0.5f)),
+            modifier = Modifier.height(48.dp).testTag("clicker_stop_all_btn"),
+            contentPadding = PaddingValues(horizontal = 14.dp),
+          ) {
+            Text("停全部(${state.clickingAccountIds.size})", fontWeight = FontWeight.SemiBold)
           }
         }
       }
     }
 
-    // 2. Presets Card
+    // 连点方案
     Surface(
       shape = RoundedCornerShape(13.dp),
       color = palette.card,
@@ -515,7 +299,10 @@ internal fun ClickerSheetContent(
           state.clickerConfig.presets.forEach { p ->
             val selected = p.id == preset.id
             Surface(
-              onClick = { onSelectPreset(p.id) },
+              onClick = {
+                commitParamsNow(intervalText, jitterText, offsetText, latestPreset)
+                onSelectPreset(p.id)
+              },
               shape = RoundedCornerShape(999.dp),
               color = if (selected) palette.accentSoft else palette.subtle,
               border = BorderStroke(1.dp, if (selected) palette.accentBorder else palette.border),
@@ -619,23 +406,37 @@ internal fun ClickerSheetContent(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "参数设置",
-            fontSize = 12.5.sp,
+            text = "点击间隔",
+            fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
-            color = palette.secondary,
+            color = palette.ink,
           )
+          val interval = intervalText.toLongOrNull()?.coerceIn(1, 60_000) ?: preset.intervalMs
           Text(
-            text = "间隔≥1ms · 波动≤50% · 微调≤30",
-            fontSize = 10.5.sp,
-            color = palette.muted,
+            text = "目标 ${"%.1f".format(1000.0 / interval)} 次/秒",
+            fontSize = 12.sp,
+            color = palette.primary,
           )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          listOf(10L, 20L, 50L, 100L).forEach { ms ->
+            ChoiceChip(
+              label = "$ms 毫秒",
+              selected = intervalText.toLongOrNull() == ms && jitterText.toIntOrNull() == 0,
+              modifier = Modifier.weight(1f).testTag("interval_$ms"),
+            ) {
+              intervalText = ms.toString()
+              jitterText = "0"
+              commitParamsNow(intervalText, jitterText, offsetText, latestPreset)
+            }
+          }
         }
         Row(
           modifier = Modifier.fillMaxWidth(),
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           CompactParamField(
-            label = "点击间隔",
+            label = "自定义间隔",
             value = intervalText,
             unit = "毫秒",
             onValueChange = {
@@ -666,7 +467,7 @@ internal fun ClickerSheetContent(
           CompactParamField(
             label = "随机微调",
             value = offsetText,
-            unit = "点",
+            unit = "像素",
             onValueChange = {
               offsetText = it.filter(Char::isDigit).take(2)
             },
@@ -682,8 +483,9 @@ internal fun ClickerSheetContent(
       }
     }
 
-    // 4. Ripple Switch Card
+    // 高速连点时关闭点击提示，减少重绘。
     Surface(
+      enabled = preset.intervalMs > 30,
       onClick = { onToggleRipple(!state.clickerConfig.showRipple) },
       shape = RoundedCornerShape(13.dp),
       color = palette.card,
@@ -698,14 +500,15 @@ internal fun ClickerSheetContent(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Text(
-          text = "显示点击提示",
+          text = if (preset.intervalMs <= 30) "高速连点时自动隐藏提示" else "显示点击提示",
           fontSize = 13.5.sp,
           fontWeight = FontWeight.Medium,
           color = palette.ink,
           modifier = Modifier.weight(1f),
         )
         Switch(
-          checked = state.clickerConfig.showRipple,
+          enabled = preset.intervalMs > 30,
+          checked = state.clickerConfig.showRipple && preset.intervalMs > 30,
           onCheckedChange = onToggleRipple,
         )
       }
@@ -903,412 +706,25 @@ internal fun ClickerSheetContent(
 
     Spacer(Modifier.height(10.dp))
   }
-
-  if (showTimerDialog) {
-    ClickerTimerDialog(
-      initialState = timerState,
-      onDismiss = { showTimerDialog = false },
-      onConfirm = { hour, minute, second, durationSec, autoLock ->
-        onScheduleTimer(hour, minute, second, durationSec, autoLock)
-        showTimerDialog = false
-      },
-    )
-  }
 }
 
 @Composable
-private fun ClickerTimerDialog(
-  initialState: TimerState,
-  onDismiss: () -> Unit,
-  onConfirm: (hour: Int, minute: Int, second: Int, durationSeconds: Long, autoLockScreen: Boolean) -> Unit,
-) {
+private fun ChoiceChip(label: String, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
   val palette = BigHeroTheme.palette
-  val defaultTarget = remember { ServerClockSync.nowLocalDateTime().plusMinutes(1) }
-  var hour by remember {
-    mutableStateOf(if (initialState.isActive) initialState.targetHour else defaultTarget.hour)
-  }
-  var minute by remember {
-    mutableStateOf(if (initialState.isActive) initialState.targetMinute else defaultTarget.minute)
-  }
-  var second by remember {
-    mutableStateOf(if (initialState.isActive) initialState.targetSecond else defaultTarget.second)
-  }
-  var durationText by remember {
-    mutableStateOf(initialState.durationSeconds.toString())
-  }
-  var autoLockScreen by remember { mutableStateOf(initialState.autoLockScreen) }
-
-  var nowDateTime by remember { mutableStateOf(ServerClockSync.nowLocalDateTime()) }
-  LaunchedEffect(Unit) {
-    while (true) {
-      nowDateTime = ServerClockSync.nowLocalDateTime()
-      delay(ServerClockSync.msUntilNextSecond())
-    }
-  }
-
-  val durationSec = durationText.toLongOrNull() ?: 0L
-  val (_, isTomorrow) = TimerScheduler.computeDelaySecondsUntil(nowDateTime, hour, minute, second)
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = palette.card,
-    shape = RoundedCornerShape(20.dp),
-    title = {
-      Text(
-        text = "定时启动连点",
-        fontWeight = FontWeight.Bold,
-        fontSize = 17.sp,
-        color = palette.ink,
-      )
-    },
-    text = {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        // 1. Start Clock Time (24-hour HH:mm:ss)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Text(
-              text = "几点启动（24小时制）",
-              fontSize = 13.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = palette.ink,
-            )
-            Text(
-              text = "${if (isTomorrow) "明日" else "今日"} %02d:%02d:%02d".format(hour, minute, second),
-              fontFamily = FontFamily.Monospace,
-              fontSize = 12.sp,
-              fontWeight = FontWeight.SemiBold,
-              color = palette.primary,
-              modifier = Modifier.testTag("timer_dialog_target_preview"),
-            )
-          }
-
-          // Scroll-wheel 24-hour HH : mm : ss selector
-          Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-              .fillMaxWidth()
-              .clip(RoundedCornerShape(12.dp))
-              .background(palette.subtle)
-              .border(1.dp, palette.borderSubtle, RoundedCornerShape(12.dp))
-              .padding(vertical = 4.dp, horizontal = 8.dp),
-          ) {
-            // Highlighted center selection band behind the 3 wheels
-            Box(
-              modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(palette.accentSoft)
-                .border(1.dp, palette.accentBorder, RoundedCornerShape(9.dp)),
-            )
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.Center,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              WheelNumberPicker(
-                rangeSize = 24,
-                value = hour,
-                unitLabel = "时",
-                onValueChange = { hour = it },
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("timer_wheel_hour"),
-              )
-              Text(
-                text = ":",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.primary,
-              )
-              WheelNumberPicker(
-                rangeSize = 60,
-                value = minute,
-                unitLabel = "分",
-                onValueChange = { minute = it },
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("timer_wheel_min"),
-              )
-              Text(
-                text = ":",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Bold,
-                color = palette.primary,
-              )
-              WheelNumberPicker(
-                rangeSize = 60,
-                value = second,
-                unitLabel = "秒",
-                onValueChange = { second = it },
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("timer_wheel_sec"),
-              )
-            }
-          }
-
-          // Quick relative fill chips that compute exact HH:mm:ss
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-          ) {
-            listOf(10L to "10秒后", 60L to "1分钟后", 600L to "10分钟后", 1800L to "30分钟后").forEach { (offsetSec, label) ->
-              Surface(
-                onClick = {
-                  val t = ServerClockSync.nowLocalDateTime().plusSeconds(offsetSec)
-                  hour = t.hour
-                  minute = t.minute
-                  second = t.second
-                },
-                shape = RoundedCornerShape(8.dp),
-                color = palette.subtle,
-                border = BorderStroke(1.dp, palette.borderSubtle),
-                modifier = Modifier
-                  .weight(1f)
-                  .height(30.dp)
-                  .testTag("timer_quick_offset_$offsetSec"),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = label,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = palette.secondary,
-                    maxLines = 1,
-                  )
-                }
-              }
-            }
-          }
-        }
-
-        HorizontalDivider(color = palette.borderSubtle, thickness = 1.dp)
-
-        // 2. Duration in seconds ("启动多久")
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-          Text(
-            text = "启动多久（按秒计时）",
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = palette.ink,
-          )
-          val durationOptions = listOf(10L to "10秒", 30L to "30秒", 60L to "60秒", 300L to "5分钟", 0L to "不限时")
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-          ) {
-            durationOptions.forEach { (secs, label) ->
-              val selected = durationSec == secs
-              Surface(
-                onClick = { durationText = secs.toString() },
-                shape = RoundedCornerShape(8.dp),
-                color = if (selected) palette.accentSoft else palette.subtle,
-                border = BorderStroke(1.dp, if (selected) palette.accentBorder else palette.borderSubtle),
-                modifier = Modifier
-                  .weight(1f)
-                  .height(32.dp)
-                  .testTag("timer_duration_$secs"),
-              ) {
-                Box(contentAlignment = Alignment.Center) {
-                  Text(
-                    text = label,
-                    fontSize = 11.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (selected) palette.primary else palette.secondary,
-                    maxLines = 1,
-                  )
-                }
-              }
-            }
-          }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Text(text = "自定义", fontSize = 12.sp, color = palette.secondary)
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              modifier = Modifier
-                .width(104.dp)
-                .height(34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(palette.subtle)
-                .border(1.dp, palette.border, RoundedCornerShape(8.dp))
-                .padding(horizontal = 8.dp),
-            ) {
-              BasicTextField(
-                value = durationText,
-                onValueChange = { durationText = it.filter(Char::isDigit).take(5) },
-                singleLine = true,
-                textStyle = TextStyle(
-                  color = palette.ink,
-                  fontFamily = FontFamily.Monospace,
-                  fontSize = 13.sp,
-                  fontWeight = FontWeight.SemiBold,
-                ),
-                cursorBrush = SolidColor(palette.primary),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier
-                  .weight(1f)
-                  .testTag("timer_duration_input"),
-              )
-              Text(text = "秒", fontSize = 11.sp, color = palette.muted)
-            }
-            Text(text = "0 表示不限时", fontSize = 11.sp, color = palette.muted)
-          }
-        }
-
-        HorizontalDivider(color = palette.borderSubtle, thickness = 1.dp)
-
-        // 3. Auto black-screen sleep switch
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Text(
-            text = "启动后自动黑屏休眠",
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = palette.ink,
-            modifier = Modifier.weight(1f),
-          )
-          Switch(
-            checked = autoLockScreen,
-            onCheckedChange = { autoLockScreen = it },
-            modifier = Modifier.testTag("timer_auto_lock_switch"),
-          )
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = { onConfirm(hour, minute, second, durationSec, autoLockScreen) },
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-          containerColor = palette.primary,
-          contentColor = palette.onPrimary,
-        ),
-        modifier = Modifier.testTag("clicker_timer_confirm_btn"),
-      ) {
-        Text("确定定时", fontWeight = FontWeight.SemiBold)
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) {
-        Text("取消", color = palette.secondary)
-      }
-    },
-  )
-}
-
-@Composable
-private fun WheelNumberPicker(
-  rangeSize: Int,
-  value: Int,
-  unitLabel: String,
-  onValueChange: (Int) -> Unit,
-  modifier: Modifier = Modifier,
-) {
-  val palette = BigHeroTheme.palette
-  val itemHeight = 36.dp
-  val totalCount = rangeSize * 400
-  val midBase = (totalCount / 2) - ((totalCount / 2) % rangeSize)
-  val safeValue = value.coerceIn(0, rangeSize - 1)
-
-  val listState = rememberLazyListState(initialFirstVisibleItemIndex = midBase + safeValue)
-  val flingBehavior = rememberSnapFlingBehavior(lazyListState = listState)
-  val coroutineScope = rememberCoroutineScope()
-  val latestOnChange by rememberUpdatedState(onValueChange)
-  var lastCenteredVal by remember { mutableStateOf(safeValue) }
-
-  // Track which item sits closest to the vertical center of the 3-row viewport
-  LaunchedEffect(listState, rangeSize) {
-    snapshotFlow {
-      val info = listState.layoutInfo
-      val items = info.visibleItemsInfo
-      if (items.isEmpty()) return@snapshotFlow null
-      val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
-      val centered = items.minByOrNull { abs((it.offset + it.size / 2) - center) }
-      centered?.let { it.index % rangeSize }
-    }
-      .mapNotNull { it }
-      .distinctUntilChanged()
-      .collect { centeredVal ->
-        lastCenteredVal = centeredVal
-        latestOnChange(centeredVal)
-      }
-  }
-
-  // Sync wheel ONLY when value changes externally (e.g. clicking "10秒后" / "1分钟后" quick chips)
-  LaunchedEffect(safeValue) {
-    if (safeValue != lastCenteredVal) {
-      lastCenteredVal = safeValue
-      listState.scrollToItem(midBase + safeValue)
-    }
-  }
-
-  Box(
-    contentAlignment = Alignment.Center,
-    modifier = modifier.height(itemHeight * 3),
+  Surface(
+    onClick = onClick,
+    modifier = modifier.heightIn(min = 38.dp),
+    shape = RoundedCornerShape(10.dp),
+    color = if (selected) palette.primary else palette.subtle,
   ) {
-    LazyColumn(
-      state = listState,
-      flingBehavior = flingBehavior,
-      contentPadding = PaddingValues(vertical = itemHeight),
-      horizontalAlignment = Alignment.CenterHorizontally,
-      modifier = Modifier
-        .fillMaxWidth()
-        .height(itemHeight * 3),
-    ) {
-      items(count = totalCount) { idx ->
-        val num = idx % rangeSize
-        val isSelected = num == safeValue
-        Box(
-          contentAlignment = Alignment.Center,
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(itemHeight)
-            .clickable {
-              coroutineScope.launch { listState.animateScrollToItem(idx) }
-            },
-        ) {
-          Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-          ) {
-            Text(
-              text = "%02d".format(num),
-              fontFamily = FontFamily.Monospace,
-              fontSize = if (isSelected) 19.sp else 14.sp,
-              fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-              color = if (isSelected) palette.primary else palette.muted.copy(alpha = 0.55f),
-              textAlign = TextAlign.Center,
-            )
-            if (isSelected) {
-              Text(
-                text = unitLabel,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                color = palette.primary.copy(alpha = 0.8f),
-              )
-            }
-          }
-        }
-      }
+    Box(contentAlignment = Alignment.Center) {
+      Text(
+        label,
+        color = if (selected) palette.onPrimary else palette.secondary,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.sp,
+        maxLines = 1,
+      )
     }
   }
 }
@@ -1338,8 +754,8 @@ private fun CompactParamField(
   value: String,
   unit: String,
   onValueChange: (String) -> Unit,
-  onFocusLost: () -> Unit = {},
   modifier: Modifier = Modifier,
+  onFocusLost: () -> Unit = {},
 ) {
   val palette = BigHeroTheme.palette
   var focused by remember { mutableStateOf(false) }

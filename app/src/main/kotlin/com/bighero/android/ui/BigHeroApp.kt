@@ -16,6 +16,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -23,7 +24,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,24 +36,34 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsIgnoringVisibility
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.GpsFixed
@@ -57,6 +71,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -87,7 +102,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -97,8 +115,14 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -109,22 +133,23 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
 import com.bighero.android.BigHeroUiState
 import com.bighero.android.BigHeroViewModel
 import com.bighero.android.R
 import com.bighero.android.data.SecurityUtils
+import com.bighero.android.model.AccountLoadState
 import com.bighero.android.model.ClickPoint
-import com.bighero.android.timer.TimerState
 import com.bighero.android.ui.theme.BigHeroTheme
 import com.bighero.android.ui.theme.CeladonColors
 import com.bighero.android.web.AccountRuntimeRouter
 import com.bighero.android.web.RippleEvent
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BigHeroApp(viewModel: BigHeroViewModel) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -137,8 +162,14 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
   var showSettingsSheet by remember { mutableStateOf(false) }
   var showAddAccountDialog by remember { mutableStateOf(false) }
   var showImportDialog by remember { mutableStateOf(false) }
+  var toolbarPinned by remember { mutableStateOf(false) }
 
-  val timerState by viewModel.timerState.collectAsStateWithLifecycle()
+  val gameId = state.activeAccountId?.takeIf { it in state.runningAccountIds }
+  val isFullscreenGame = state.settings.fullscreenMode && (gameId != null || !state.isInitialized)
+  LaunchedEffect(isFullscreenGame) {
+    if (!isFullscreenGame) toolbarPinned = false
+  }
+  if (isFullscreenGame) ImmersiveGameEffect((context as? Activity)?.window)
 
   // Keep screen awake while accounts or auto-clickers are running so synthetic WebView touches
   // don't allow Android's idle screen timeout to dim/throttle or lock the display prematurely.
@@ -170,11 +201,12 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
           .navigationBarsPadding()
           .padding(horizontal = 16.dp, vertical = 12.dp),
       ) { data ->
-        Surface(
-          shape = RoundedCornerShape(999.dp),
-          color = if (palette.isDark) Color(0xF2222D2A) else Color(0xF2182422),
-          border = BorderStroke(1.dp, palette.accentBorder),
-          shadowElevation = 6.dp,
+        // 这条提示没有操作按钮，允许点击穿过提示到达游戏底栏。
+        Box(
+          Modifier
+            .shadow(6.dp, CircleShape)
+            .background(if (palette.isDark) Color(0xF2222D2A) else Color(0xF2182422), CircleShape)
+            .border(1.dp, palette.accentBorder, CircleShape),
         ) {
           Text(
             text = data.visuals.message,
@@ -190,29 +222,31 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
     },
     containerColor = palette.stage,
     topBar = {
-      TopShellBar(
-        state = state,
-        isTimerActive = timerState.isActive,
-        onOpenAccounts = { showAccountsSheet = true },
-        onStartAll = { viewModel.startAllAccounts() },
-        onLockScreen = { viewModel.setScreenLocked(true) },
-        onReload = { viewModel.reloadActiveAccount() },
-        onOpenClicker = { showClickerSheet = true },
-        onOpenSettings = { showSettingsSheet = true },
-      )
+      if (!isFullscreenGame && !state.isPickingPoints && !state.isScreenLocked) {
+        TopShellBar(
+          state = state,
+          onOpenAccounts = { showAccountsSheet = true },
+          onStartAll = { viewModel.startAllAccounts() },
+          onLockScreen = { viewModel.setScreenLocked(true) },
+          onReload = { viewModel.reloadActiveAccount() },
+          onOpenClicker = { showClickerSheet = true },
+          onOpenSettings = { showSettingsSheet = true },
+        )
+      }
     },
   ) { innerPadding ->
     Box(
       modifier = Modifier
         .fillMaxSize()
-        .padding(innerPadding)
+        // 全屏模式下游戏、选点和连点始终共用完整窗口，工具栏与系统栏只覆盖画面。
+        .padding(if (isFullscreenGame) PaddingValues(0.dp) else innerPadding)
         .background(palette.stage),
     ) {
-      val activeId = state.activeAccountId
-      if (activeId != null && state.runningAccountIds.contains(activeId)) {
+      if (gameId != null) {
         GameWebViewStage(
           viewModel = viewModel,
-          activeAccountId = activeId,
+          activeAccountId = gameId,
+          activeAccountName = state.activeAccount?.name,
           runningAccountIds = state.runningAccountIds,
           reloadNonce = state.reloadNonce,
           isPickingPoints = state.isPickingPoints,
@@ -224,6 +258,45 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
             showClickerSheet = true
           },
         )
+        if (isFullscreenGame && !state.isPickingPoints && !state.isScreenLocked) {
+          GameToolbar(
+            gameId = gameId,
+            clicking = gameId in state.clickingAccountIds,
+            pinned = toolbarPinned,
+            onPinnedChange = { toolbarPinned = it },
+          ) { collapse, onTogglePin ->
+            TopShellBar(
+              state = state,
+              floating = true,
+              pinned = toolbarPinned,
+              onTogglePin = onTogglePin,
+              onOpenAccounts = {
+                collapse()
+                showAccountsSheet = true
+              },
+              onStartAll = {
+                collapse()
+                viewModel.startAllAccounts()
+              },
+              onLockScreen = {
+                collapse()
+                viewModel.setScreenLocked(true)
+              },
+              onReload = {
+                collapse()
+                viewModel.reloadActiveAccount()
+              },
+              onOpenClicker = {
+                collapse()
+                showClickerSheet = true
+              },
+              onOpenSettings = {
+                collapse()
+                showSettingsSheet = true
+              },
+            )
+          }
+        }
       } else if (state.isInitialized) {
         EmptyStageCard(
           accountCount = state.accounts.size,
@@ -235,19 +308,14 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
           onAddAccount = { showAddAccountDialog = true },
           onImportLogin = { showImportDialog = true },
         )
+      } else {
+        EnteringGameOverlay(accountName = null, onRevealPage = null)
       }
     }
   }
 
   if (showAccountsSheet) {
-    ModalBottomSheet(
-      onDismissRequest = { showAccountsSheet = false },
-      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-      containerColor = palette.stage,
-      dragHandle = {
-        BottomSheetDefaults.DragHandle(color = palette.border)
-      },
-    ) {
+    AppBottomSheet(isFullscreenGame, onDismissRequest = { showAccountsSheet = false }) {
       AccountsSheetContent(
         state = state,
         clickerCountsFlow = viewModel.clickerCounts,
@@ -278,30 +346,18 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
   }
 
   if (showClickerSheet) {
-    ModalBottomSheet(
-      onDismissRequest = { showClickerSheet = false },
-      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-      containerColor = palette.stage,
-      dragHandle = {
-        BottomSheetDefaults.DragHandle(color = palette.border)
-      },
-    ) {
+    AppBottomSheet(isFullscreenGame, onDismissRequest = { showClickerSheet = false }) {
       ClickerSheetContent(
         state = state,
         clickerCountsFlow = viewModel.clickerCounts,
-        timerStateFlow = viewModel.timerState,
-        onToggle = { viewModel.toggleClickerForActive() },
+        clickerRatesFlow = viewModel.clickerRates,
+        onToggle = { if (viewModel.toggleClickerForActive()) showClickerSheet = false },
         onStopAll = { viewModel.stopAllClickers() },
-        onScheduleTimer = { h, m, s, durSec, autoLock ->
-          viewModel.scheduleClickerTimer(h, m, s, durSec, autoLock)
-        },
-        onStartTimerNow = { viewModel.startTimerNow() },
-        onCancelTimer = { viewModel.cancelTimer() },
         onSelectPreset = { viewModel.selectPreset(it) },
         onCreatePreset = { viewModel.createPreset(it) },
         onRenamePreset = { viewModel.renameCurrentPreset(it) },
         onDeletePreset = { viewModel.deleteCurrentPreset() },
-        onUpdateParams = { i, j, o -> viewModel.updatePresetParams(i, j, o) },
+        onUpdateParams = viewModel::updatePresetParams,
         onToggleRipple = { viewModel.setShowRipple(it) },
         onBeginPick = {
           showClickerSheet = false
@@ -314,14 +370,7 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
   }
 
   if (showSettingsSheet) {
-    ModalBottomSheet(
-      onDismissRequest = { showSettingsSheet = false },
-      sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-      containerColor = palette.stage,
-      dragHandle = {
-        BottomSheetDefaults.DragHandle(color = palette.border)
-      },
-    ) {
+    AppBottomSheet(isFullscreenGame, onDismissRequest = { showSettingsSheet = false }) {
       SettingsSheetContent(
         state = state,
         onToggleDarkTheme = { viewModel.setDarkTheme(it) },
@@ -361,10 +410,33 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
     BlackScreenLockOverlay(
       onlineCount = state.runningAccountIds.size,
       clickingCount = state.clickingAccountIds.size,
-      timerStateFlow = viewModel.timerState,
       onUnlock = { viewModel.setScreenLocked(false) },
     )
   }
+  }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AppBottomSheet(
+  fullscreen: Boolean,
+  onDismissRequest: () -> Unit,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  val palette = BigHeroTheme.palette
+  // 固定外侧顶部边距，避免弹层偏移改变内部留白，反复改变高度和展开位置。
+  val safeBounds = WindowInsets.systemBarsIgnoringVisibility.union(WindowInsets.displayCutout)
+  ModalBottomSheet(
+    onDismissRequest = onDismissRequest,
+    modifier = Modifier.windowInsetsPadding(safeBounds.only(WindowInsetsSides.Top)),
+    contentWindowInsets = { safeBounds.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) },
+    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    containerColor = palette.stage,
+    dragHandle = { BottomSheetDefaults.DragHandle(color = palette.border) },
+  ) {
+    // 弹层有独立窗口，打开面板时也保持全屏，避免系统栏遮住货币和底部菜单。
+    if (fullscreen) ImmersiveGameEffect((LocalView.current.parent as? DialogWindowProvider)?.window)
+    content()
   }
 }
 
@@ -433,7 +505,9 @@ internal fun LiveStatusDot(
 @Composable
 private fun TopShellBar(
   state: BigHeroUiState,
-  isTimerActive: Boolean,
+  floating: Boolean = false,
+  pinned: Boolean = false,
+  onTogglePin: (() -> Unit)? = null,
   onOpenAccounts: () -> Unit,
   onStartAll: () -> Unit,
   onLockScreen: () -> Unit,
@@ -444,16 +518,169 @@ private fun TopShellBar(
   val palette = BigHeroTheme.palette
   val activeAcc = state.activeAccount
   val isActiveRunning = activeAcc != null && state.runningAccountIds.contains(activeAcc.id) && !state.isScreenLocked
-  val clickerHighlighted = state.clickingAccountIds.isNotEmpty() || isTimerActive
+  val clickerHighlighted = state.clickingAccountIds.isNotEmpty()
   val canStartMore = state.runningAccountIds.size < state.settings.maxConcurrent &&
     state.accounts.any { !state.runningAccountIds.contains(it.id) }
+
+  if (floating) {
+    // 全屏悬浮工具栏：通透墨玉半透明条，与游戏画面及侧边把手自然融合，避免白底生硬感。
+    val hudShape = RoundedCornerShape(15.dp)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(46.dp)
+        .clip(hudShape)
+        .background(
+          Brush.verticalGradient(
+            listOf(Color(0xDE162624), Color(0xE8101C1B)),
+          ),
+        )
+        .border(
+          1.dp,
+          Brush.verticalGradient(listOf(Color(0x528FD6C7), Color(0x265DC0AE))),
+          hudShape,
+        )
+        .padding(horizontal = 6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      if (onTogglePin != null) {
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier = Modifier
+            .size(34.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (pinned) Color(0x335DC0AE) else Color.Transparent)
+            .testTag("game_toolbar_pin")
+            .semantics {
+              role = Role.Button
+              contentDescription = if (pinned) "取消置顶工具栏" else "置顶工具栏"
+              stateDescription = if (pinned) "已置顶" else "未置顶"
+            }
+            .clickable(role = Role.Button, onClick = onTogglePin),
+        ) {
+          Icon(
+            imageVector = if (pinned) Icons.Rounded.PushPin else Icons.Outlined.PushPin,
+            contentDescription = null,
+            tint = if (pinned) Color(0xFF74F6B2) else Color(0xFFD5E3DF),
+            modifier = Modifier.size(18.dp),
+          )
+        }
+        Box(
+          modifier = Modifier
+            .padding(horizontal = 2.dp)
+            .width(1.dp)
+            .height(18.dp)
+            .background(Color(0x2ED8E6E2)),
+        )
+      }
+
+      Row(
+        modifier = Modifier
+          .weight(1f)
+          .height(34.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .background(Color(0x1CFFFFFF))
+          .border(0.5.dp, Color(0x1FFFFFFF), RoundedCornerShape(10.dp))
+          .clickable(onClick = onOpenAccounts)
+          .padding(start = 8.dp, end = 5.dp)
+          .testTag("btn_accounts"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        LiveStatusDot(active = isActiveRunning, size = 6.dp)
+        Text(
+          text = activeAcc?.name ?: "未选择账号",
+          style = MaterialTheme.typography.labelLarge,
+          fontWeight = FontWeight.Medium,
+          color = Color(0xFFF1F7F5),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f),
+        )
+        Text(
+          text = "${state.runningAccountIds.size}/${state.settings.maxConcurrent}",
+          fontFamily = FontFamily.Monospace,
+          fontSize = 10.5.sp,
+          fontWeight = FontWeight.Medium,
+          color = Color(0xB8C5D8D3),
+        )
+        Icon(
+          imageVector = Icons.Rounded.KeyboardArrowDown,
+          contentDescription = "切换账号",
+          tint = Color(0xB8C5D8D3),
+          modifier = Modifier.size(15.dp),
+        )
+      }
+
+      FloatingHudIconButton(
+        icon = Icons.Rounded.PlayArrow,
+        contentDescription = "一键全启动",
+        tint = if (canStartMore) Color(0xFF74F6B2) else Color(0x99C5D8D3),
+        highlighted = canStartMore,
+        iconSize = 19.dp,
+        onClick = onStartAll,
+        modifier = Modifier.testTag("btn_start_all"),
+      )
+
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+          .size(34.dp)
+          .clip(RoundedCornerShape(10.dp))
+          .background(if (clickerHighlighted) Color(0x333FC48B) else Color.Transparent)
+          .clickable(onClick = onOpenClicker)
+          .testTag("btn_clicker"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.GpsFixed,
+          contentDescription = "连点器",
+          tint = if (clickerHighlighted) Color(0xFF74F6B2) else Color(0xFFE6F1EE),
+          modifier = Modifier.size(18.dp),
+        )
+        if (state.clickingAccountIds.isNotEmpty() && !state.isScreenLocked) {
+          Box(
+            modifier = Modifier
+              .align(Alignment.TopEnd)
+              .padding(4.dp),
+          ) {
+            LiveStatusDot(active = true, size = 4.5.dp)
+          }
+        }
+      }
+
+      FloatingHudIconButton(
+        icon = Icons.Rounded.Lock,
+        contentDescription = "黑屏省电",
+        onClick = onLockScreen,
+        modifier = Modifier.testTag("btn_screen_lock"),
+      )
+      FloatingHudIconButton(
+        icon = Icons.Rounded.Refresh,
+        contentDescription = "刷新",
+        onClick = onReload,
+        modifier = Modifier.testTag("btn_reload"),
+      )
+      FloatingHudIconButton(
+        icon = Icons.Rounded.Settings,
+        contentDescription = "设置",
+        onClick = onOpenSettings,
+        modifier = Modifier.testTag("btn_settings"),
+      )
+    }
+    return
+  }
 
   Surface(
     color = palette.toolbar,
     tonalElevation = 0.dp,
     modifier = Modifier.fillMaxWidth(),
   ) {
-    Column(modifier = Modifier.statusBarsPadding()) {
+    Column(
+      modifier = if (state.settings.fullscreenMode && isActiveRunning) Modifier else Modifier.windowInsetsPadding(
+        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+      ),
+    ) {
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -543,7 +770,7 @@ private fun TopShellBar(
           }
         }
 
-        // Auto-Clicker icon button with live indicator dot (active when clicking or timer scheduled)
+        // Auto-Clicker icon button with live indicator dot
         Surface(
           onClick = onOpenClicker,
           shape = RoundedCornerShape(9.dp),
@@ -564,7 +791,7 @@ private fun TopShellBar(
               tint = if (clickerHighlighted) palette.green else palette.primary,
               modifier = Modifier.size(18.dp),
             )
-            if (clickerHighlighted && !state.isScreenLocked) {
+            if (state.clickingAccountIds.isNotEmpty() && !state.isScreenLocked) {
               Box(
                 modifier = Modifier
                   .align(Alignment.TopEnd)
@@ -604,6 +831,33 @@ private fun TopShellBar(
 }
 
 @Composable
+private fun FloatingHudIconButton(
+  icon: ImageVector,
+  contentDescription: String,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+  tint: Color = Color(0xFFE6F1EE),
+  highlighted: Boolean = false,
+  iconSize: Dp = 17.dp,
+) {
+  Box(
+    contentAlignment = Alignment.Center,
+    modifier = modifier
+      .size(34.dp)
+      .clip(RoundedCornerShape(10.dp))
+      .background(if (highlighted) Color(0x245DC0AE) else Color.Transparent)
+      .clickable(onClick = onClick),
+  ) {
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = tint,
+      modifier = Modifier.size(iconSize),
+    )
+  }
+}
+
+@Composable
 private fun TopIconButton(
   icon: ImageVector,
   contentDescription: String,
@@ -635,6 +889,7 @@ private fun TopIconButton(
 private fun GameWebViewStage(
   viewModel: BigHeroViewModel,
   activeAccountId: String,
+  activeAccountName: String?,
   runningAccountIds: Set<String>,
   reloadNonce: Int,
   isPickingPoints: Boolean,
@@ -646,10 +901,23 @@ private fun GameWebViewStage(
   var stageSize by remember { mutableStateOf(IntSize.Zero) }
   val density = LocalDensity.current
   val isRemoteActive = viewModel.runtime.isRemoteRunning(activeAccountId)
+  val loadStates by viewModel.accountLoadStates.collectAsStateWithLifecycle()
+  val currentLoadState = loadStates[activeAccountId]
+  var dismissedLoading by remember(activeAccountId, reloadNonce) { mutableStateOf(false) }
+  LaunchedEffect(currentLoadState) {
+    if (currentLoadState == AccountLoadState.LOADING || currentLoadState == AccountLoadState.READY) {
+      dismissedLoading = false
+    }
+  }
+  val showEnteringOverlay = currentLoadState != AccountLoadState.READY && !dismissedLoading
+  BackHandler(enabled = dismissedLoading && currentLoadState != AccountLoadState.READY) {
+    dismissedLoading = false
+  }
 
   Box(
     modifier = Modifier
       .fillMaxSize()
+      .testTag("game_stage")
       .onSizeChanged {
         stageSize = it
         viewModel.runtime.updateStageSize(it.width, it.height)
@@ -726,6 +994,19 @@ private fun GameWebViewStage(
       stageSize = stageSize,
     )
 
+    AnimatedVisibility(
+      visible = showEnteringOverlay,
+      enter = EnterTransition.None,
+      exit = fadeOut(tween(160)),
+    ) {
+      EnteringGameOverlay(
+        accountName = activeAccountName,
+        loadState = currentLoadState,
+        onRetry = viewModel::reloadActiveAccount,
+        onRevealPage = { dismissedLoading = true },
+      )
+    }
+
     if (isPickingPoints) {
       BackHandler(enabled = true) {
         onDonePicking()
@@ -786,6 +1067,7 @@ private fun GameWebViewStage(
           shadowElevation = 8.dp,
           modifier = Modifier
             .align(Alignment.TopCenter)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(horizontal = 12.dp, vertical = 14.dp),
         ) {
           Row(
@@ -1130,6 +1412,157 @@ private fun RemoteSlotSurfaceStage(
       surfaceViewRef = sv
     },
   )
+}
+
+@Composable
+private fun EnteringGameOverlay(
+  accountName: String?,
+  onRevealPage: (() -> Unit)?,
+  loadState: AccountLoadState? = null,
+  onRetry: (() -> Unit)? = null,
+) {
+  val login = loadState == AccountLoadState.LOGIN
+  val retry = loadState == AccountLoadState.DELAYED || loadState == AccountLoadState.ERROR
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(
+        Brush.verticalGradient(
+          colors = listOf(Color(0xFF101C1B), Color(0xFF142C28), Color(0xFF0A1514)),
+        ),
+      )
+      .pointerInput(Unit) { detectTapGestures { /* 拦截底层未就绪网页的误触 */ } }
+      .testTag("entering_game_overlay"),
+  ) {
+    LoadingLandscape(Modifier.matchParentSize())
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+      modifier = Modifier
+        .align(Alignment.Center)
+        .padding(horizontal = 28.dp),
+    ) {
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+          .size(86.dp)
+          .background(Color(0x115DC0AE), CircleShape)
+          .border(1.dp, Color(0x475DC0AE), CircleShape),
+      ) {
+        Image(
+          painter = painterResource(id = R.drawable.ic_bighero_logo),
+          contentDescription = null,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier
+            .size(70.dp)
+            .clip(CircleShape)
+            .border(1.dp, Color(0xBBD7BB80), CircleShape),
+        )
+      }
+      Text(
+        text = when (loadState) {
+          AccountLoadState.LOGIN -> "请先登录游戏"
+          AccountLoadState.ERROR -> "游戏加载失败"
+          AccountLoadState.ENTERING -> "正在进入游戏"
+          AccountLoadState.DELAYED -> "仍在加载游戏资源"
+          else -> "正在启动游戏"
+        },
+        fontSize = 16.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = Color(0xFFF0F6F4),
+      )
+      if (!accountName.isNullOrBlank()) {
+        Text(
+          text = accountName,
+          fontSize = 12.5.sp,
+          color = Color(0xFFB5CFC8),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      if (!login && loadState != AccountLoadState.ERROR) LoadingDots()
+    }
+
+    if (onRevealPage != null && (login || retry)) {
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+          .align(Alignment.BottomCenter)
+          .navigationBarsPadding()
+          .padding(bottom = 92.dp),
+      ) {
+        Surface(
+          onClick = onRevealPage,
+          shape = CircleShape,
+          color = if (login) CeladonColors.DarkPrimary else Color(0x10FFFFFF),
+          border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+          modifier = Modifier.testTag("show_login"),
+        ) {
+          Text(
+            text = if (login) "前往登录" else "查看登录页",
+            fontSize = 13.sp,
+            color = if (login) CeladonColors.DarkOnPrimary else Color(0xFFDCE8E4),
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+          )
+        }
+        if (retry && onRetry != null) {
+          Button(
+            onClick = onRetry,
+            colors = ButtonDefaults.buttonColors(CeladonColors.DarkPrimary, CeladonColors.DarkOnPrimary),
+            modifier = Modifier.testTag("retry_loading"),
+          ) { Text("重新加载") }
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun LoadingLandscape(modifier: Modifier) {
+  Canvas(modifier) {
+    val w = size.width
+    val h = size.height
+    val moon = Offset(w * 0.74f, h * 0.68f)
+    val radius = minOf(w, h) * 0.084f
+    drawCircle(Brush.radialGradient(listOf(Color(0x33F5DDAB), Color.Transparent), moon, radius * 3), radius * 3, moon)
+    drawCircle(Color(0xB8E8D8B1), radius, moon)
+    // 远山与近山共用屏幕相对坐标，给下方登录和重试按钮保留深色背景。
+    drawPath(Path().apply {
+      moveTo(0f, h * 0.62f)
+      cubicTo(w * 0.16f, h * 0.64f, w * 0.25f, h * 0.76f, w * 0.45f, h * 0.72f)
+      cubicTo(w * 0.62f, h * 0.68f, w * 0.69f, h * 0.74f, w, h * 0.63f)
+      lineTo(w, h)
+      lineTo(0f, h)
+      close()
+    }, Color(0xFF25443D))
+    drawPath(Path().apply {
+      moveTo(0f, h * 0.75f)
+      cubicTo(w * 0.23f, h * 0.62f, w * 0.38f, h * 0.8f, w * 0.64f, h * 0.76f)
+      cubicTo(w * 0.77f, h * 0.74f, w * 0.84f, h * 0.67f, w, h * 0.7f)
+      lineTo(w, h)
+      lineTo(0f, h)
+      close()
+    }, Brush.verticalGradient(listOf(Color(0xFF18322F), Color(0xFF0A1514)), h * 0.7f, h * 0.9f))
+  }
+}
+
+// 游戏初始化时只更新三个小圆点，避免持续刷新整屏加载动画。
+@Composable
+private fun LoadingDots() {
+  var current by remember { mutableIntStateOf(0) }
+  LaunchedEffect(Unit) {
+    while (true) {
+      delay(380)
+      current = (current + 1) % 3
+    }
+  }
+  Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+    repeat(3) { index ->
+      val color = if (index == current) CeladonColors.DarkPrimary else Color(0x505DC0AE)
+      Box(Modifier.size(6.dp).background(color, CircleShape))
+    }
+  }
 }
 
 @Composable

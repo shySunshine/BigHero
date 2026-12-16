@@ -2,29 +2,30 @@ package com.bighero.android.clicker
 
 import com.bighero.android.model.ClickPoint
 import com.bighero.android.model.ClickerPreset
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.math.abs
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class AutoClickerEngineTest {
 
-  private class FakeDispatcher : ClickDispatcher {
+  private class FakeDispatcher(
+    var acceptClicks: Boolean = true,
+  ) : ClickDispatcher {
     val running = ConcurrentHashMap.newKeySet<String>()
     val clicks = CopyOnWriteArrayList<Triple<String, Float, Float>>()
+    val rippleFlags = CopyOnWriteArrayList<Boolean>()
 
     override fun isRunning(accountId: String): Boolean = running.contains(accountId)
 
-    override fun dispatchClick(accountId: String, rx: Float, ry: Float, offsetPx: Int, showRipple: Boolean) {
+    override fun dispatchClick(accountId: String, rx: Float, ry: Float, offsetPx: Int, showRipple: Boolean): Boolean {
+      if (!acceptClicks) return false
       clicks.add(Triple(accountId, rx, ry))
+      rippleFlags.add(showRipple)
+      return true
     }
   }
 
@@ -40,10 +41,30 @@ class AutoClickerEngineTest {
     ),
   )
 
+  private fun driveEngine(
+    engine: AutoClickerEngine,
+    advanceMs: Long,
+    clockRef: LongArray,
+  ) {
+    val targetNs = clockRef[0] + advanceMs * 1_000_000L
+    while (true) {
+      val waitNs = engine.stepTasksOnce()
+      if (waitNs == Long.MAX_VALUE) break
+      val nextNs = clockRef[0] + waitNs
+      if (nextNs > targetNs) {
+        clockRef[0] = targetNs
+        break
+      }
+      clockRef[0] = nextNs
+    }
+    engine.publishStatsSnapshot(clockRef[0])
+  }
+
   @Test
-  fun start_failsWhenAccountNotRunningOrNoPoints() = runTest {
+  fun start_failsWhenAccountNotRunningOrNoPoints() {
     val fake = FakeDispatcher()
-    val engine = AutoClickerEngine(fake, StandardTestDispatcher(testScheduler))
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
     try {
       assertTrue(engine.start("acc1", { samplePreset() }, { false }).isFailure)
 
@@ -56,28 +77,27 @@ class AutoClickerEngineTest {
   }
 
   @Test
-  fun start_cyclesPointsAndStopsCleanly() = runTest {
+  fun start_cyclesPointsAndStopsCleanly() {
     val fake = FakeDispatcher()
     fake.running.add("acc1")
-    val engine = AutoClickerEngine(fake, StandardTestDispatcher(testScheduler))
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
     try {
       val res = engine.start("acc1", { samplePreset(intervalMs = 100L) }, { true })
       assertTrue(res.isSuccess)
       assertTrue(engine.isRunning("acc1"))
 
-      runCurrent()
-      advanceTimeBy(250L)
-      runCurrent()
+      driveEngine(engine, advanceMs = 250L, clockRef = clock)
 
       // At t=0 (click 1), t=100 (click 2), t=200 (click 3)
       assertEquals(3, fake.clicks.size)
       assertEquals(Triple("acc1", 0.2f, 0.3f), fake.clicks[0])
       assertEquals(Triple("acc1", 0.8f, 0.9f), fake.clicks[1])
       assertEquals(Triple("acc1", 0.2f, 0.3f), fake.clicks[2])
+      assertTrue(fake.rippleFlags.all { it })
       assertEquals(3L, engine.runningCounts.value["acc1"])
 
       engine.stop("acc1")
-      runCurrent()
       assertFalse(engine.isRunning("acc1"))
       assertFalse(engine.runningCounts.value.containsKey("acc1"))
     } finally {
@@ -86,51 +106,44 @@ class AutoClickerEngineTest {
   }
 
   @Test
-  fun rapidRestart_oldJobCleanupDoesNotWipeReplacementJob() = runTest {
+  fun rapidRestart_oldTaskDoesNotWipeReplacement() {
     val fake = FakeDispatcher()
     fake.running.add("acc1")
-    val engine = AutoClickerEngine(fake, StandardTestDispatcher(testScheduler))
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
     try {
       assertTrue(engine.start("acc1", { samplePreset(intervalMs = 100L) }, { false }).isSuccess)
       assertTrue(engine.start("acc1", { samplePreset(intervalMs = 50L) }, { false }).isSuccess)
-      runCurrent()
-      advanceTimeBy(120L)
-      runCurrent()
+      driveEngine(engine, advanceMs = 120L, clockRef = clock)
 
-      assertTrue("Replacement job must remain running", engine.isRunning("acc1"))
-      assertTrue("Replacement job counts must stay positive", (engine.runningCounts.value["acc1"] ?: 0L) >= 2L)
+      assertTrue("Replacement task must remain running", engine.isRunning("acc1"))
+      assertTrue("Replacement task counts must stay positive", (engine.runningCounts.value["acc1"] ?: 0L) >= 3L)
     } finally {
       engine.shutdown()
     }
   }
 
   @Test
-  fun multiAccountConcurrentClicking_tracksIndependentCountsAndAutoStopsWhenAccountStops() = runTest {
+  fun multipleAccounts_runConcurrentlyAndStopIndependently() {
     val fake = FakeDispatcher()
     fake.running.addAll(listOf("a1", "a2"))
-    val engine = AutoClickerEngine(fake, StandardTestDispatcher(testScheduler))
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
     try {
       assertTrue(engine.start("a1", { samplePreset(intervalMs = 100L) }, { false }).isSuccess)
       assertTrue(engine.start("a2", { samplePreset(intervalMs = 100L) }, { false }).isSuccess)
-      runCurrent()
-      advanceTimeBy(150L)
-      runCurrent()
+      driveEngine(engine, advanceMs = 150L, clockRef = clock)
 
+      assertTrue(engine.isRunning("a1"))
+      assertTrue(engine.isRunning("a2"))
       assertEquals(2L, engine.runningCounts.value["a1"])
       assertEquals(2L, engine.runningCounts.value["a2"])
 
-      // Simulate a1 stopping externally
-      fake.running.remove("a1")
-      advanceTimeBy(150L)
-      runCurrent()
-
-      assertFalse(engine.isRunning("a1"))
-      assertFalse(engine.runningCounts.value.containsKey("a1"))
-      assertTrue(engine.isRunning("a2"))
-      assertTrue((engine.runningCounts.value["a2"] ?: 0L) >= 3L)
-
+      fake.running.remove("a2")
+      driveEngine(engine, advanceMs = 150L, clockRef = clock)
+      assertTrue(engine.isRunning("a1"))
+      assertFalse(engine.isRunning("a2"))
       engine.stopAll()
-      runCurrent()
       assertTrue(engine.runningCounts.value.isEmpty())
     } finally {
       engine.shutdown()
@@ -138,21 +151,134 @@ class AutoClickerEngineTest {
   }
 
   @Test
-  fun start_supportsUltraFast1msInterval() = runTest {
+  fun tenMillis_dispatchesHundredClicksPerSecondAndSuppressesRipple() {
+    val fake = FakeDispatcher()
+    fake.running.add("a1")
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
+    val preset = samplePreset(intervalMs = 10L)
+    try {
+      assertTrue(engine.start("a1", { preset }, { true }).isSuccess)
+      driveEngine(engine, advanceMs = 999L, clockRef = clock)
+      assertEquals(100, fake.clicks.size)
+      assertTrue(fake.rippleFlags.none { it })
+    } finally {
+      engine.shutdown()
+    }
+  }
+
+  @Test
+  fun start_supportsUltraFast1msIntervalAndSuppressesRipple() {
     val fake = FakeDispatcher()
     fake.running.add("acc1")
-    val engine = AutoClickerEngine(fake, StandardTestDispatcher(testScheduler))
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
     try {
-      val res = engine.start("acc1", { samplePreset(intervalMs = 1L) }, { false })
+      val res = engine.start("acc1", { samplePreset(intervalMs = 1L) }, { true })
       assertTrue(res.isSuccess)
-      runCurrent()
-      advanceTimeBy(10L)
-      runCurrent()
+      driveEngine(engine, advanceMs = 10L, clockRef = clock)
 
-      // At t=0..10ms with 1ms interval -> 11 clicks
+      // At t=0..10ms with 1ms interval -> 11 clicks, all with ripples suppressed (<= 30ms)
       assertEquals(11, fake.clicks.size)
       assertEquals(11L, engine.runningCounts.value["acc1"])
+      assertTrue("High-frequency (<=30ms) must suppress ripple", fake.rippleFlags.none { it })
     } finally {
+      engine.shutdown()
+    }
+  }
+
+  @Test
+  fun fixedRate15ms_maintainsSubMillisecondAverageErrorAndAccurateRate() {
+    val fake = FakeDispatcher()
+    fake.running.add("acc1")
+    val clock = longArrayOf(0L)
+    val clickTimestampsNs = mutableListOf<Long>()
+    val trackingDispatcher = object : ClickDispatcher {
+      override fun isRunning(accountId: String): Boolean = fake.isRunning(accountId)
+      override fun dispatchClick(accountId: String, rx: Float, ry: Float, offsetPx: Int, showRipple: Boolean): Boolean {
+        clickTimestampsNs.add(clock[0])
+        // Simulate 2ms dispatch jitter on every click
+        clock[0] += 2_000_000L
+        return fake.dispatchClick(accountId, rx, ry, offsetPx, showRipple)
+      }
+    }
+    val engine = AutoClickerEngine(trackingDispatcher, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
+    try {
+      assertTrue(engine.start("acc1", { samplePreset(intervalMs = 15L) }, { false }).isSuccess)
+      while (clickTimestampsNs.size < 101) {
+        val waitNs = engine.stepTasksOnce()
+        if (waitNs > 0L && waitNs != Long.MAX_VALUE) {
+          clock[0] += waitNs
+        }
+        if (clickTimestampsNs.size % 15 == 0) {
+          engine.publishStatsSnapshot(clock[0])
+        }
+      }
+      engine.publishStatsSnapshot(clock[0])
+
+      // 100 intervals across 101 clicks must average 15.0ms despite 2ms execution jitter (fixed-rate!)
+      val totalDurationMs = (clickTimestampsNs.last() - clickTimestampsNs.first()) / 1_000_000.0
+      val avgIntervalMs = totalDurationMs / 100.0
+      assertTrue("Expected avg interval ~15.0ms, got $avgIntervalMs", abs(avgIntervalMs - 15.0) < 1.0)
+
+      val rate = engine.runningRates.value["acc1"] ?: 0.0
+      assertTrue("Expected rate ~66.7/s, got $rate", rate in 64.0..69.0)
+    } finally {
+      engine.shutdown()
+    }
+  }
+
+  @Test
+  fun droppedClicks_doNotInflateCountAndMissedTicksAreNotReplayedInBurst() {
+    val fake = FakeDispatcher(acceptClicks = false)
+    fake.running.add("acc1")
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
+    try {
+      assertTrue(engine.start("acc1", { samplePreset(intervalMs = 15L) }, { false }).isSuccess)
+      driveEngine(engine, advanceMs = 60L, clockRef = clock)
+      assertEquals("Dropped clicks must not increment count", 0L, engine.runningCounts.value["acc1"])
+
+      // Re-enable acceptance and simulate a 30ms stall (2 missed 15ms intervals).
+      fake.acceptClicks = true
+      clock[0] += 30_000_000L
+      val waitNs = engine.stepTasksOnce()
+      engine.publishStatsSnapshot(clock[0])
+      // Fire one click, then wait a full interval instead of replaying missed clicks.
+      assertEquals(1L, engine.runningCounts.value["acc1"])
+      assertEquals(15_000_000L, waitNs)
+    } finally {
+      engine.shutdown()
+    }
+  }
+
+  @Test
+  fun stopAll_synchronizedWithStatsSnapshotNeverLeavesStaleCounts() {
+    val fake = FakeDispatcher()
+    fake.running.add("acc1")
+    fake.running.add("acc2")
+    val clock = longArrayOf(0L)
+    val engine = AutoClickerEngine(fake, nanoTimeProvider = { clock[0] }, useBackgroundThread = false)
+    val snapshotRunning = java.util.concurrent.atomic.AtomicBoolean(true)
+    val snapshotThread = Thread {
+      while (snapshotRunning.get()) {
+        engine.publishStatsSnapshot(clock[0])
+      }
+    }
+    try {
+      snapshotThread.start()
+      repeat(200) {
+        assertTrue(engine.start("acc1", { samplePreset(intervalMs = 50L) }, { false }).isSuccess)
+        assertTrue(engine.start("acc2", { samplePreset(intervalMs = 50L) }, { false }).isSuccess)
+        engine.stepTasksOnce()
+        clock[0] += 200_000_000L
+        engine.stopAll()
+        assertTrue("runningCounts must be empty right after stopAll", engine.runningCounts.value.isEmpty())
+        assertTrue("runningRates must be empty right after stopAll", engine.runningRates.value.isEmpty())
+      }
+    } finally {
+      snapshotRunning.set(false)
+      snapshotThread.join(2_000L)
       engine.shutdown()
     }
   }

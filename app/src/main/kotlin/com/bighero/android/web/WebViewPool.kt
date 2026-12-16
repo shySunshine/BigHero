@@ -7,11 +7,13 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
@@ -27,7 +29,6 @@ import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.bighero.android.clicker.ClickDispatcher
 import com.bighero.android.data.SecurityUtils
 import com.bighero.android.model.Account
 import com.bighero.android.model.AccountLoadState
@@ -44,8 +45,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 import kotlin.random.Random
 
 data class RippleEvent(val id: Long, val rx: Float, val ry: Float)
@@ -55,6 +57,59 @@ data class RippleEvent(val id: Long, val rx: Float, val ry: Float)
  * is backgrounded or the screen is locked, preventing timer/WebSocket/rAF freeze.
  */
 class KeepAliveWebView(context: Context) : WebView(context) {
+  private var pendingInitialUrl: String? = null
+  private val initialLoadHandler = Handler(Looper.getMainLooper())
+  private var initialLoadFallback: Runnable? = null
+  var onViewportSizeChanged: ((Int, Int) -> Unit)? = null
+
+  fun loadInitialUrlWhenLaidOut(url: String) {
+    cancelPendingInitialLoad()
+    if (width > 0 && height > 0) {
+      loadUrl(url)
+      return
+    }
+    pendingInitialUrl = url
+    val fallback = Runnable { flushPendingInitialLoad() }
+    initialLoadFallback = fallback
+    initialLoadHandler.postDelayed(fallback, 250L)
+  }
+
+  private fun flushPendingInitialLoad() {
+    val url = pendingInitialUrl ?: return
+    pendingInitialUrl = null
+    initialLoadFallback?.let { initialLoadHandler.removeCallbacks(it) }
+    initialLoadFallback = null
+    loadUrl(url)
+  }
+
+  fun cancelPendingInitialLoad() {
+    pendingInitialUrl = null
+    initialLoadFallback?.let { initialLoadHandler.removeCallbacks(it) }
+    initialLoadFallback = null
+  }
+
+  override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+    super.onSizeChanged(w, h, ow, oh)
+    if (w > 0 && h > 0) {
+      if (pendingInitialUrl != null) {
+        flushPendingInitialLoad()
+      }
+      if (w != ow || h != oh) {
+        onViewportSizeChanged?.invoke(w, h)
+      }
+    }
+  }
+
+  override fun stopLoading() {
+    cancelPendingInitialLoad()
+    super.stopLoading()
+  }
+
+  override fun destroy() {
+    cancelPendingInitialLoad()
+    super.destroy()
+  }
+
   override fun onWindowVisibilityChanged(visibility: Int) {
     super.onWindowVisibilityChanged(View.VISIBLE)
   }
@@ -67,11 +122,11 @@ class KeepAliveWebView(context: Context) : WebView(context) {
 /**
  * Manages hardware-accelerated, isolated System WebView instances per account.
  * Includes:
- * - Reduced Chrome UA + Client Hints + X-Requested-With suppression (passes Chrome >= 91 whitelist)
+ * - Reduced Chrome UA + Client Hints
  * - Per-account Multi-Profile Cookie / LocalStorage / IndexedDB / OPFS isolation + 3rd-party cookies
  * - SabBridgeServer + GamePreloadScript (SharedArrayBuffer + Atomics + Wasm OOM fallback)
  */
-class WebViewPool(private val appContext: Context) : ClickDispatcher {
+class WebViewPool(private val appContext: Context) {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val views = ConcurrentHashMap<String, WebView>()
   private val sabBridge = SabBridgeServer().apply { start() }
@@ -94,15 +149,17 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
   private val appliedMuteByAccount = LinkedHashMap<String, Boolean>()
   private val appliedScaleByAccount = LinkedHashMap<String, Float>()
   private val appliedSkipGpuByAccount = LinkedHashMap<String, Boolean>()
-  private var activeAccountId: String? = null
+  @Volatile private var activeAccountId: String? = null
   private var appInForeground: Boolean = true
+  private var isScreenLocked: Boolean = false
   private var backgroundFps: Int = 5
   private var screenOffFps: Int = 2
   private var renderScale: Float = 1.5f
   private var backgroundSkipGpu: Boolean = true
   @Volatile private var nativeSabMode: Boolean = false
+  @Volatile private var fullscreenMode: Boolean = true
   @Volatile private var clickingMinFpsByAccount: Map<String, Int> = emptyMap()
-  private val inFlightClicks = ConcurrentHashMap<String, AtomicBoolean>()
+  private val inFlightClicks = ConcurrentHashMap<String, AtomicInteger>()
   private val lastClickEventTimeMs = ConcurrentHashMap<String, Long>()
   private val lastRippleAtMs = AtomicLong(0L)
   private var cachedPreloadKey: String? = null
@@ -126,8 +183,6 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
 
   fun runningAccountIds(): Set<String> = views.keys.toSet()
 
-  override fun isRunning(accountId: String): Boolean = views.containsKey(accountId)
-
   fun getOrCreate(account: Account, desktopMode: Boolean = true): WebView {
     views[account.id]?.let { return it }
     markAccountLoading(account.id)
@@ -140,18 +195,25 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
 
   private fun markAccountLoading(accountId: String) {
     readyTimeoutRunnables.remove(accountId)?.let { mainHandler.removeCallbacks(it) }
-    val deferred = CompletableDeferred<Unit>()
-    readyDeferreds[accountId] = deferred
+    if (readyDeferreds[accountId]?.isActive != true) readyDeferreds[accountId] = CompletableDeferred()
     _loadStates.update { it + (accountId to AccountLoadState.LOADING) }
 
-    // Fallback guard: if account stays on QR login page without WebGL canvas, unlock after 25s
+    // 慢网只提示重试，不能用超时信号揭开还没画出内容的页面。
     val fallback = Runnable {
-      if (_loadStates.value[accountId] == AccountLoadState.LOADING) {
-        markAccountReady(accountId)
+      if (_loadStates.value[accountId]?.isLoading == true) {
+        _loadStates.update { it + (accountId to AccountLoadState.DELAYED) }
       }
     }
     readyTimeoutRunnables[accountId] = fallback
     mainHandler.postDelayed(fallback, READY_FALLBACK_TIMEOUT_MS)
+  }
+
+  private fun markAccountEntering(accountId: String) {
+    if (!views.containsKey(accountId)) return
+    val state = _loadStates.value[accountId]
+    if (state == AccountLoadState.LOADING) {
+      _loadStates.update { it + (accountId to AccountLoadState.ENTERING) }
+    }
   }
 
   private fun markAccountReady(accountId: String) {
@@ -183,11 +245,47 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
     }
   }
 
+  private fun computeFullscreenCssSize(): Pair<Int, Int> {
+    val density = appContext.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+    val (physW, physH) = if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      val b = wm.currentWindowMetrics.bounds
+      b.width() to b.height()
+    } else if (wm != null) {
+      val dm = DisplayMetrics()
+      @Suppress("DEPRECATION")
+      wm.defaultDisplay?.getRealMetrics(dm)
+      dm.widthPixels to dm.heightPixels
+    } else {
+      val dm = appContext.resources.displayMetrics
+      dm.widthPixels to dm.heightPixels
+    }
+    if (physW <= 0 || physH <= 0) return 0 to 0
+    return (physW / density).roundToInt().coerceAtLeast(1) to (physH / density).roundToInt().coerceAtLeast(1)
+  }
+
+  private fun pushViewportSizeToWebView(wv: WebView) {
+    val density = appContext.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    val (cssW, cssH) = if (fullscreenMode) {
+      if (wv.width > 0 && wv.height > 0) {
+        (wv.width / density).roundToInt() to (wv.height / density).roundToInt()
+      } else {
+        computeFullscreenCssSize()
+      }
+    } else {
+      0 to 0
+    }
+    runCatching {
+      wv.evaluateJavascript("window.__bhSetViewportSize && window.__bhSetViewportSize($cssW,$cssH);", null)
+    }
+  }
+
   private fun getOrBuildPreloadScript(): String {
-    val key = "${sabBridge.port}:${sabBridge.token}:$renderScale"
+    val (fullW, fullH) = if (fullscreenMode) computeFullscreenCssSize() else (0 to 0)
+    val key = "${sabBridge.port}:${sabBridge.token}:$renderScale:$fullW:$fullH"
     val existing = cachedPreloadScript
     if (existing != null && cachedPreloadKey == key) return existing
-    val built = GamePreloadScript.build(sabBridge.port, sabBridge.token, renderScale)
+    val built = GamePreloadScript.build(sabBridge.port, sabBridge.token, renderScale, fullW, fullH)
     cachedPreloadKey = key
     cachedPreloadScript = built
     return built
@@ -195,10 +293,17 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
 
   fun get(accountId: String): WebView? = views[accountId]
 
+  fun isViewVisible(accountId: String): Boolean {
+    val view = views[accountId] ?: return false
+    return view.isAttachedToWindow && view.isShown && view.alpha > 0f && view.width > 1 && view.height > 1
+  }
+
   fun allRunningViews(): Map<String, WebView> = HashMap(views)
 
   fun reload(accountId: String) {
-    views[accountId]?.reload()
+    val wv = views[accountId] ?: return
+    markAccountLoading(accountId)
+    wv.reload()
   }
 
   fun loadUrl(accountId: String, url: String) {
@@ -209,52 +314,77 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
   fun updateThrottlePolicy(
     activeId: String?,
     inForeground: Boolean,
+    isScreenLocked: Boolean = false,
     bgFps: Int,
     offScreenFps: Int = 2,
     scale: Float = 1.5f,
     skipGpu: Boolean = true,
     nativeSab: Boolean = false,
+    fullscreenMode: Boolean = true,
     clickingMinFps: Map<String, Int> = emptyMap(),
   ) {
-    activeAccountId = activeId
-    appInForeground = inForeground
-    backgroundFps = bgFps.coerceAtLeast(0)
-    screenOffFps = offScreenFps.coerceAtLeast(0)
-    renderScale = if (scale.isFinite() && scale > 0f) scale else 0f
-    backgroundSkipGpu = skipGpu
-    nativeSabMode = nativeSab
-    clickingMinFpsByAccount = clickingMinFps
-    mainHandler.post { refreshAllRuntimePolicies() }
+    val sanitizedBgFps = bgFps.coerceAtLeast(0)
+    val sanitizedOffScreenFps = offScreenFps.coerceAtLeast(0)
+    val sanitizedScale = if (scale.isFinite() && scale > 0f) scale else 0f
+    val applyPolicy = {
+      val fullscreenChanged = this.fullscreenMode != fullscreenMode
+      activeAccountId = activeId
+      appInForeground = inForeground
+      this.isScreenLocked = isScreenLocked
+      backgroundFps = sanitizedBgFps
+      screenOffFps = sanitizedOffScreenFps
+      renderScale = sanitizedScale
+      backgroundSkipGpu = skipGpu
+      nativeSabMode = nativeSab
+      this.fullscreenMode = fullscreenMode
+      clickingMinFpsByAccount = clickingMinFps
+      refreshAllRuntimePolicies()
+      if (fullscreenChanged) {
+        views.values.forEach { pushViewportSizeToWebView(it) }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      applyPolicy()
+    } else {
+      mainHandler.post(applyPolicy)
+    }
   }
 
   private fun hasAnyLoadingAccount(): Boolean {
-    return _loadStates.value.values.any { it == AccountLoadState.LOADING }
+    return _loadStates.value.values.any {
+      it.isLoading
+    }
   }
 
   private fun desiredFpsFor(accountId: String): Int {
-    val isLoading = _loadStates.value[accountId] == AccountLoadState.LOADING
+    val st = _loadStates.value[accountId]
+    val isLoading = st?.isLoading == true
     // Never throttle an account to 1fps while it is still compiling Wasm / loading game assets!
     if (isLoading) return 0
 
     val clickFloor = clickingMinFpsByAccount[accountId] ?: 0
     val baseFps = when {
-      !appInForeground -> if (screenOffFps > 0) screenOffFps else backgroundFps
-      hasAnyLoadingAccount() -> if (accountId == activeAccountId) 0 else 1
-      else -> if (accountId == activeAccountId) 0 else backgroundFps
+      !appInForeground || isScreenLocked -> if (screenOffFps > 0) screenOffFps else backgroundFps
+      accountId == activeAccountId -> 0
+      hasAnyLoadingAccount() -> 1
+      else -> backgroundFps
     }
     if (baseFps == 0) return 0
     return if (clickFloor > baseFps) clickFloor else baseFps
   }
 
   private fun desiredMutedFor(accountId: String): Boolean {
-    return !appInForeground || accountId != activeAccountId
+    val effectiveForeground = appInForeground && !isScreenLocked
+    return !effectiveForeground || accountId != activeAccountId
   }
 
   private fun desiredSkipGpuFor(accountId: String): Boolean {
     if (!backgroundSkipGpu) return false
-    val isLoading = _loadStates.value[accountId] == AccountLoadState.LOADING
+    val st = _loadStates.value[accountId]
+    val isLoading = st?.isLoading == true
     if (isLoading) return false
-    return !appInForeground || accountId != activeAccountId
+    val effectiveForeground = appInForeground && !isScreenLocked
+    return !effectiveForeground || accountId != activeAccountId
   }
 
   private fun applyRuntimePolicyForView(accountId: String, wv: WebView, force: Boolean) {
@@ -587,16 +717,27 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
 
   /**
    * Root-free, Accessibility-free native touch click dispatched directly to target account's WebView.
+   * Uses the synchronous mainHandler (obeying VSync sync barriers) and cap=1 backpressure so
+   * high-frequency clicks do not preempt frame rendering or build up a main-thread backlog.
    */
-  override fun dispatchClick(accountId: String, rx: Float, ry: Float, offsetPx: Int, showRipple: Boolean) {
-    // Backpressure guard: if the previous click for this account hasn't drained on the main thread yet,
-    // coalesce/skip so ultra-fast intervals (e.g. 1ms) never flood MessageQueue or freeze the Stop button.
-    val inFlight = inFlightClicks.computeIfAbsent(accountId) { AtomicBoolean(false) }
-    if (!inFlight.compareAndSet(false, true)) return
+  fun dispatchClick(
+    accountId: String,
+    rx: Float,
+    ry: Float,
+    offsetPx: Int,
+    showRipple: Boolean,
+  ): Boolean {
+    val wv = views[accountId] ?: return false
+    val counter = inFlightClicks.computeIfAbsent(accountId) { AtomicInteger(0) }
+    while (true) {
+      val cur = counter.get()
+      if (cur >= MAX_IN_FLIGHT_CLICKS) return false
+      if (counter.compareAndSet(cur, cur + 1)) break
+    }
 
-    mainHandler.post {
+    val posted = mainHandler.post {
       try {
-        val wv = views[accountId] ?: return@post
+        if (views[accountId] !== wv) return@post
         val w = wv.width
         val h = wv.height
         if (w <= 0 || h <= 0) return@post
@@ -606,8 +747,8 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
         val x = (w * rx + dx).coerceIn(1f, (w - 1).toFloat())
         val y = (h * ry + dy).coerceIn(1f, (h - 1).toFloat())
 
-        // Strictly monotonic timestamps (never in the future!) so 1ms..27ms intervals never cause
-        // backward eventTime inversion in Chromium's GestureProvider / TouchEventQueue.
+        // Strictly monotonic timestamps (never in the future!) so 1ms..15ms intervals never cause
+        // backward eventTime inversion or future-clock drift in Chromium's GestureProvider.
         val now = SystemClock.uptimeMillis()
         val prevTs = lastClickEventTimeMs[accountId] ?: 0L
         val ts = if (now >= prevTs) now else prevTs
@@ -624,7 +765,7 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
         down.recycle()
         up.recycle()
 
-        if (showRipple) {
+        if (showRipple && accountId == activeAccountId && appInForeground && !isScreenLocked) {
           val prevRipple = lastRippleAtMs.get()
           if (now - prevRipple >= RIPPLE_MIN_INTERVAL_MS && lastRippleAtMs.compareAndSet(prevRipple, now)) {
             val evt = RippleEvent(
@@ -644,9 +785,14 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
           }
         }
       } finally {
-        inFlight.set(false)
+        counter.decrementAndGet()
       }
     }
+    if (!posted) {
+      counter.decrementAndGet()
+      return false
+    }
+    return true
   }
 
   private fun profileName(accountId: String): String = "acc_$accountId"
@@ -664,6 +810,11 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
     val safeUrl = SecurityUtils.sanitizeGameUrl(account.url) ?: DEFAULT_GAME_URL
 
     val wv = KeepAliveWebView(appContext)
+    wv.onViewportSizeChanged = { _, _ ->
+      if (views[account.id] === wv) {
+        pushViewportSizeToWebView(wv)
+      }
+    }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       // Use RENDERER_PRIORITY_IMPORTANT with waivedWhenNotVisible = false so OS doesn't kill hang-up,
       // while our JS rAF/Audio throttler drops background power usage to near-zero.
@@ -755,13 +906,6 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
       }
     }
 
-    // Hide X-Requested-With: <packageName> header
-    if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
-      runCatching {
-        WebSettingsCompat.setRequestedWithHeaderOriginAllowList(ws, emptySet())
-      }
-    }
-
     val allowedOrigins = SecurityUtils.buildAllowedPreloadOrigins(safeUrl)
 
     // Inject SAB + Atomics + Wasm OOM + OPFS + RenderScale + WebGL Draw-Skip preload ONLY into trusted origins
@@ -783,14 +927,19 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
     // Receive lightweight game readiness signals from trusted origins (replaces blind load timers)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
       runCatching {
-        WebViewCompat.addWebMessageListener(wv, "__bhBridge", allowedOrigins) { _, message, _, _, _ ->
-          val raw = message.data.orEmpty()
-          if (raw.contains("\"ready\"")) {
-            if (isDebuggableApp) {
-              Log.i("BigHeroWeb", "Account ${account.id} WebGL ready ($raw)")
-            }
-            markAccountReady(account.id)
+        WebViewCompat.addWebMessageListener(wv, "__bhBridge", allowedOrigins) { _, message, _, mainFrame, _ ->
+          if (!mainFrame || views[account.id] !== wv) return@addWebMessageListener
+          val type = message.data?.takeIf { it.length <= 128 }?.let { raw ->
+            runCatching { org.json.JSONObject(raw).optString("type") }.getOrNull()
           }
+          when (type) {
+            "ready" -> markAccountReady(account.id)
+            "stage_ready" -> markAccountEntering(account.id)
+            "login" -> _loadStates.update { it + (account.id to AccountLoadState.LOGIN) }
+            "loading" -> markAccountLoading(account.id)
+            else -> return@addWebMessageListener
+          }
+          if (isDebuggableApp) Log.i("BigHeroWeb", "Game stage $type")
         }
       }
     }
@@ -854,10 +1003,24 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
         return scheme != "http" && scheme != "https"
       }
 
+      override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+        super.onPageStarted(view, url, favicon)
+        if (views[account.id] === view && _loadStates.value[account.id] != AccountLoadState.LOADING) {
+          markAccountLoading(account.id)
+        }
+      }
+
       override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
-        if (view != null) {
-          applyRuntimePolicyForView(account.id, view, force = true)
+        if (view == null || views[account.id] !== view) return
+        applyRuntimePolicyForView(account.id, view, force = true)
+        pushViewportSizeToWebView(view)
+        val finishedHost = url?.let { runCatching { URI(it).host.orEmpty() }.getOrNull() }.orEmpty()
+        val accountHost = runCatching { URI(safeUrl).host.orEmpty() }.getOrNull().orEmpty()
+        val isGame = SecurityUtils.rootDomain(accountHost) == "wanyiwan.top" ||
+          SecurityUtils.rootDomain(finishedHost) == "wanyiwan.top"
+        if (!isGame && finishedHost.isNotEmpty() && _loadStates.value[account.id] != AccountLoadState.ERROR) {
+          markAccountReady(account.id)
         }
       }
 
@@ -890,8 +1053,15 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
         return true
       }
 
+      private fun showLoadFailure(view: WebView?, request: WebResourceRequest?) {
+        if (request?.isForMainFrame == true && views[account.id] === view) {
+          _loadStates.update { it + (account.id to AccountLoadState.ERROR) }
+        }
+      }
+
       override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
         super.onReceivedError(view, request, error)
+        showLoadFailure(view, request)
         if (isDebuggableApp) {
           Log.e("BigHeroWeb", "NetErr ${error?.errorCode} ${error?.description} url=${request?.url}")
         } else {
@@ -901,6 +1071,7 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
 
       override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
         super.onReceivedHttpError(view, request, errorResponse)
+        showLoadFailure(view, request)
         if (isDebuggableApp) {
           Log.e("BigHeroWeb", "HttpErr ${errorResponse?.statusCode} url=${request?.url}")
         } else {
@@ -909,13 +1080,14 @@ class WebViewPool(private val appContext: Context) : ClickDispatcher {
       }
     }
 
-    wv.loadUrl(safeUrl)
+    wv.loadInitialUrlWhenLaidOut(safeUrl)
     return wv
   }
 
   companion object {
     private val CHROME_MAJOR_REGEX = Regex("""Chrome/(\d+)""")
     private const val READY_FALLBACK_TIMEOUT_MS = 25_000L
-    private const val RIPPLE_MIN_INTERVAL_MS = 100L
+    private const val RIPPLE_MIN_INTERVAL_MS = 250L
+    private const val MAX_IN_FLIGHT_CLICKS = 1
   }
 }

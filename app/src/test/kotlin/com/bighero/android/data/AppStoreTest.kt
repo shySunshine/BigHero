@@ -40,6 +40,7 @@ class AppStoreTest {
 
     val customSettings = AppSettings(
       maxConcurrent = 5,
+      fullscreenMode = false,
       darkTheme = true,
       backgroundFps = 2,
       renderScale = 1.0f,
@@ -68,6 +69,18 @@ class AppStoreTest {
 
     val leftoverTmps = dir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
     assertTrue("No temporary files should remain after atomic writes", leftoverTmps.isEmpty())
+  }
+
+  @Test
+  fun clickerConfig_ignoresLegacyAlarmField() {
+    val dir = tempFolder.newFolder("legacy_alarm")
+    val store = AppStore(dir)
+    dir.resolve("clicker.json").writeText(
+      """{"presets":[{"id":"legacy","name":"旧方案"}],"activePresetId":"legacy","alarm":{"accountId":"a1","hour":12,"minute":30,"second":5,"durationSeconds":5,"repeatDaily":true,"targetEpochMs":1800000000000}}""",
+    )
+    val loaded = store.loadClickerConfig()
+    assertEquals("legacy", loaded.activePresetId)
+    assertEquals(1, loaded.presets.size)
   }
 
   @Test

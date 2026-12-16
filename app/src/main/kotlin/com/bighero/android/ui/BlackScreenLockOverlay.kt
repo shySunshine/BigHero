@@ -53,15 +53,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.bighero.android.timer.ServerClockSync
-import com.bighero.android.timer.TimerPhase
-import com.bighero.android.timer.TimerScheduler
-import com.bighero.android.timer.TimerState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
 
@@ -80,22 +75,20 @@ private val LOCK_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:m
 @Composable
 internal fun BlackScreenLockOverlay(
   onlineCount: Int,
-  clickingCount: Int = 0,
-  timerStateFlow: StateFlow<TimerState>,
+  clickingCount: Int,
   onUnlock: () -> Unit,
 ) {
   val context = LocalContext.current
   val density = LocalDensity.current
   val coroutineScope = rememberCoroutineScope()
   val latestOnUnlock by rememberUpdatedState(onUnlock)
-  val timerState by timerStateFlow.collectAsStateWithLifecycle()
 
-  var nowDateTime by remember { mutableStateOf(ServerClockSync.nowLocalDateTime()) }
+  var nowDateTime by remember { mutableStateOf(LocalDateTime.now()) }
   LaunchedEffect(Unit) {
-    // Align updates to exact whole-second boundary (+8ms) using calibrated server time
     while (true) {
-      nowDateTime = ServerClockSync.nowLocalDateTime()
-      delay(ServerClockSync.msUntilNextSecond())
+      nowDateTime = LocalDateTime.now()
+      val waitMs = 1_008L - (System.currentTimeMillis() % 1_000L)
+      delay(waitMs.coerceIn(15L, 1_010L))
     }
   }
 
@@ -211,11 +204,6 @@ internal fun BlackScreenLockOverlay(
         append("已开启省电防断线")
         if (onlineCount > 0) append(" · 在线 $onlineCount 个")
         if (clickingCount > 0) append(" · 连点 $clickingCount 个")
-        if (timerState.phase == TimerPhase.WAITING) {
-          append(" · ${timerState.targetClockLabel} 开启连点")
-        } else if (timerState.phase == TimerPhase.RUNNING && timerState.durationSeconds > 0L) {
-          append(" · 剩余 ${TimerScheduler.formatCountdown(timerState.remainingSec)}")
-        }
       }
       Text(
         text = subStatus,
