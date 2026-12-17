@@ -12,25 +12,28 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
@@ -42,7 +45,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
@@ -125,12 +131,23 @@ internal fun ImmersiveGameEffect(window: Window?) {
   }
 }
 
+@Stable
+internal class GameToolbarPositionState {
+  var menuPositioned by mutableStateOf(false)
+  var menuX by mutableFloatStateOf(0f)
+  var menuY by mutableFloatStateOf(0f)
+  var handlePositioned by mutableStateOf(false)
+  var handleDockedRight by mutableStateOf(true)
+  var handleY by mutableFloatStateOf(0f)
+}
+
 @Composable
 internal fun GameToolbar(
   gameId: String,
   clicking: Boolean,
   pinned: Boolean,
   onPinnedChange: (Boolean) -> Unit,
+  positionState: GameToolbarPositionState = remember { GameToolbarPositionState() },
   content: @Composable (collapse: () -> Unit, onTogglePin: () -> Unit) -> Unit,
 ) {
   val density = LocalDensity.current
@@ -145,18 +162,21 @@ internal fun GameToolbar(
   val tuckDistancePx = with(density) { 8.dp.toPx() }
   val pullPeekDistancePx = with(density) { 16.dp.toPx() }
   val pullDirectExpandPx = with(density) { 44.dp.toPx() }
-  val collapseSwipeThresholdPx = with(density) { 20.dp.toPx() }
+  val menuDefaultTopMarginPx = with(density) { 6.dp.toPx() }
+  val safeTopPx = WindowInsets.safeDrawing.getTop(density).toFloat()
 
   var expanded by remember(gameId) { mutableStateOf(pinned) }
   var peeked by remember(gameId) { mutableStateOf(false) }
   var pressed by remember { mutableStateOf(false) }
   var dragging by remember { mutableStateOf(false) }
+  var draggingMenu by remember { mutableStateOf(false) }
   var containerSize by remember { mutableStateOf(IntSize.Zero) }
-  var hasPositioned by remember { mutableStateOf(false) }
-  var dockedRight by remember { mutableStateOf(true) }
+  var menuSize by remember { mutableStateOf(IntSize.Zero) }
+  var hasPositioned by remember { mutableStateOf(positionState.handlePositioned) }
+  var dockedRight by remember { mutableStateOf(positionState.handleDockedRight) }
 
   val animX = remember { Animatable(0f) }
-  val animY = remember { Animatable(0f) }
+  val animY = remember { Animatable(positionState.handleY) }
   // 0f = 半藏缩进侧边，1f = 完整滑出可点
   val revealProgress = remember { Animatable(0f) }
 
@@ -196,18 +216,58 @@ internal fun GameToolbar(
     0f
   }
 
+  val maxMenuX = if (containerSize.width > 0 && menuSize.width > 0) {
+    (containerSize.width - menuSize.width).coerceAtLeast(0).toFloat()
+  } else {
+    0f
+  }
+  val maxMenuY = if (containerSize.height > 0 && menuSize.height > 0) {
+    (containerSize.height - menuSize.height).coerceAtLeast(0).toFloat()
+  } else {
+    0f
+  }
+  val defaultMenuX = if (containerSize.width > 0 && menuSize.width > 0) {
+    ((containerSize.width - menuSize.width) / 2f).coerceIn(0f, maxMenuX)
+  } else {
+    0f
+  }
+  val defaultMenuY = (safeTopPx + menuDefaultTopMarginPx).let {
+    if (maxMenuY > 0f) it.coerceIn(0f, maxMenuY) else it
+  }
+
   // 屏幕尺寸变化时，保持把手停靠在有效边界内。
   LaunchedEffect(containerSize, maxX, maxY) {
     if (maxX <= 0f || maxY <= 0f) return@LaunchedEffect
     if (!hasPositioned) {
+      val initialY = maxY * DEFAULT_HANDLE_POSITION
       animX.snapTo(maxX)
-      animY.snapTo(maxY * DEFAULT_HANDLE_POSITION)
+      animY.snapTo(initialY)
       hasPositioned = true
+      positionState.handlePositioned = true
+      positionState.handleDockedRight = true
+      positionState.handleY = initialY
     } else if (!dragging) {
       val clampedX = if (dockedRight) maxX else minX
       val clampedY = animY.value.coerceIn(minY, maxY)
       animX.snapTo(clampedX)
       animY.snapTo(clampedY)
+      positionState.handleDockedRight = dockedRight
+      positionState.handleY = clampedY
+    }
+  }
+
+  // 屏幕尺寸或工具栏尺寸变化时，保持展开菜单栏在屏幕有效区域内。
+  LaunchedEffect(containerSize, menuSize, safeTopPx) {
+    if (containerSize.width <= 0 || containerSize.height <= 0 || menuSize.width <= 0 || menuSize.height <= 0) {
+      return@LaunchedEffect
+    }
+    if (!positionState.menuPositioned) {
+      positionState.menuX = defaultMenuX
+      positionState.menuY = defaultMenuY
+      positionState.menuPositioned = true
+    } else if (!draggingMenu) {
+      positionState.menuX = positionState.menuX.coerceIn(0f, maxMenuX)
+      positionState.menuY = positionState.menuY.coerceIn(0f, maxMenuY)
     }
   }
 
@@ -235,9 +295,9 @@ internal fun GameToolbar(
     }
   }
 
-  // 顶部工具栏展开且未置顶时，几秒内无操作自动收起；取消置顶后也会重新开始计时。
-  LaunchedEffect(expanded, pinned) {
-    if (expanded && !pinned) {
+  // 展开且未置顶时，几秒内无操作自动收起；拖拽放置期间暂停计时，松手后重新计时。
+  LaunchedEffect(expanded, pinned, draggingMenu) {
+    if (expanded && !pinned && !draggingMenu) {
       delay(AUTO_COLLAPSE_MENU_DELAY_MS)
       collapseIfNotPinned()
     }
@@ -247,11 +307,20 @@ internal fun GameToolbar(
   val latestDockedRight by rememberUpdatedState(dockedRight)
   val latestMaxX by rememberUpdatedState(maxX)
   val latestMaxY by rememberUpdatedState(maxY)
+  val latestMaxMenuX by rememberUpdatedState(maxMenuX)
+  val latestMaxMenuY by rememberUpdatedState(maxMenuY)
+  val latestDefaultMenuX by rememberUpdatedState(defaultMenuX)
+  val latestDefaultMenuY by rememberUpdatedState(defaultMenuY)
 
   val handleScale by animateFloatAsState(
     targetValue = if (pressed || dragging) 1.08f else 1f,
     animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMedium),
     label = "toolbar_handle_scale",
+  )
+  val menuDragScale by animateFloatAsState(
+    targetValue = if (draggingMenu) 1.02f else 1f,
+    animationSpec = spring(dampingRatio = 0.75f, stiffness = Spring.StiffnessMedium),
+    label = "toolbar_menu_drag_scale",
   )
 
   fun openToolbar() {
@@ -270,23 +339,79 @@ internal fun GameToolbar(
       Box(Modifier.fillMaxSize().background(Color(0x24121F1C)).pointerInput(Unit) { detectTapGestures { collapseIfNotPinned() } })
     }
 
-    Column(
-      horizontalAlignment = Alignment.CenterHorizontally,
+    val displayedMenuX = if (positionState.menuPositioned) positionState.menuX else defaultMenuX
+    val displayedMenuY = if (positionState.menuPositioned) positionState.menuY else defaultMenuY
+
+    Box(
       modifier = Modifier
+        .offset { IntOffset(displayedMenuX.roundToInt(), displayedMenuY.roundToInt()) }
+        .onSizeChanged { menuSize = it }
+        .widthIn(max = 420.dp)
         .fillMaxWidth()
-        .align(Alignment.TopCenter),
+        .padding(horizontal = 10.dp),
     ) {
       AnimatedVisibility(
         visible = expanded,
-        enter = expandVertically(tween(180), expandFrom = Alignment.Top),
-        exit = shrinkVertically(tween(150), shrinkTowards = Alignment.Top),
+        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.94f, animationSpec = tween(160)),
+        exit = fadeOut(tween(130)) + scaleOut(targetScale = 0.94f, animationSpec = tween(140)),
       ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer {
+              scaleX = menuDragScale
+              scaleY = menuDragScale
+            }
+            .testTag("game_toolbar_menu")
+            // 在 Initial 阶段监听超过 touchSlop 的滑动：短按正常触发按钮，拖动则平滑移动整条菜单栏到任意位置。
+            .pointerInput(positionState) {
+              val touchSlop = viewConfig.touchSlop
+              awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                var totalDx = 0f
+                var totalDy = 0f
+                var movedPastSlop = false
+                val startX = if (positionState.menuPositioned) positionState.menuX else latestDefaultMenuX
+                val startY = if (positionState.menuPositioned) positionState.menuY else latestDefaultMenuY
+
+                try {
+                  while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) {
+                      if (movedPastSlop) change.consume()
+                      break
+                    }
+                    val delta = change.positionChange()
+                    if (delta.x == 0f && delta.y == 0f) continue
+
+                    totalDx += delta.x
+                    totalDy += delta.y
+                    if (!movedPastSlop && hypot(totalDx, totalDy) > touchSlop) {
+                      movedPastSlop = true
+                      draggingMenu = true
+                      view.performSubtleTick()
+                    }
+                    if (!movedPastSlop) continue
+
+                    change.consume()
+                    positionState.menuPositioned = true
+                    positionState.menuX = (startX + totalDx).coerceIn(0f, latestMaxMenuX)
+                    positionState.menuY = (startY + totalDy).coerceIn(0f, latestMaxMenuY)
+                  }
+                } finally {
+                  if (movedPastSlop) {
+                    draggingMenu = false
+                  }
+                }
+              }
+            },
+        ) {
           Box(
             Modifier
-              .safeDrawingPadding()
-              .padding(start = 10.dp, top = 6.dp, end = 10.dp)
-              .shadow(8.dp, RoundedCornerShape(15.dp), ambientColor = Color.Black, spotColor = Color.Black),
+              .fillMaxWidth()
+              .shadow(if (draggingMenu) 14.dp else 8.dp, RoundedCornerShape(15.dp), ambientColor = Color.Black, spotColor = Color.Black),
           ) { content(collapseIfNotPinned, togglePin) }
           Box(
             contentAlignment = Alignment.TopCenter,
@@ -294,19 +419,6 @@ internal fun GameToolbar(
               .size(width = 64.dp, height = 30.dp)
               .padding(top = 3.dp)
               .testTag("game_toolbar_collapse")
-              .pointerInput(Unit) {
-                var distance = 0f
-                detectVerticalDragGestures(
-                  onDragStart = { distance = 0f },
-                  onVerticalDrag = { _, delta -> distance += delta },
-                  onDragEnd = {
-                    if (distance < -collapseSwipeThresholdPx) {
-                      view.performSubtleTick()
-                      forceCollapse()
-                    }
-                  },
-                )
-              }
               .clickable(role = Role.Button) {
                 view.performSubtleTick()
                 forceCollapse()
@@ -423,6 +535,8 @@ internal fun GameToolbar(
                 ) {
                   view.performConfirmTap()
                   dockedRight = snapRight
+                  positionState.handleDockedRight = snapRight
+                  positionState.handleY = animY.value
                   peeked = false
                   expanded = true
                   scope.launch {
@@ -439,6 +553,8 @@ internal fun GameToolbar(
                     view.performSubtleTick()
                   }
                   dockedRight = snapRight
+                  positionState.handleDockedRight = snapRight
+                  positionState.handleY = animY.value
                   peeked = shouldPeek
                   scope.launch {
                     animX.animateTo(

@@ -1491,11 +1491,24 @@ object GamePreloadScript {
                 'html, body { touch-action: manipulation !important; -webkit-text-size-adjust: 100% !important; }',
                 'html.__bh_game_active, body.__bh_game_active { margin: 0 !important; padding: 0 !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; overflow: hidden !important; background: #000 !important; touch-action: none !important; user-select: none !important; -webkit-user-select: none !important; -webkit-touch-callout: none !important; }',
                 '.__bh_fit_ancestor { position: static !important; transform: none !important; filter: none !important; backdrop-filter: none !important; perspective: none !important; contain: none !important; margin: 0 !important; padding: 0 !important; border: none !important; max-width: none !important; max-height: none !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; overflow: visible !important; }',
-                'html:not(.__bh_login_open) iframe#game-iframe, iframe.__bh_game_iframe { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; max-width: var(--bh-vw, 100vw) !important; max-height: var(--bh-vh, 100vh) !important; min-width: var(--bh-vw, 100vw) !important; min-height: var(--bh-vh, 100vh) !important; margin: 0 !important; padding: 0 !important; transform: none !important; z-index: 2147483647 !important; border: none !important; background: #000 !important; touch-action: none !important; }'
+                'html:not(.__bh_login_open) iframe#game-iframe, iframe.__bh_game_iframe { position: fixed !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; width: var(--bh-vw, 100vw) !important; height: var(--bh-vh, 100vh) !important; max-width: var(--bh-vw, 100vw) !important; max-height: var(--bh-vh, 100vh) !important; min-width: var(--bh-vw, 100vw) !important; min-height: var(--bh-vh, 100vh) !important; margin: 0 !important; padding: 0 !important; transform: none !important; z-index: 2147483647 !important; border: none !important; background: #000 !important; touch-action: none !important; }',
+                'html.__bh_login_open [class*="page-"] > [class*="imageContainer-"] { display: none !important; }',
+                'html.__bh_login_open [class*="page-"] > [class*="container-"] { min-width: 0 !important; width: 100vw !important; max-width: 100vw !important; overflow-y: auto !important; }',
+                'html.__bh_login_open [class*="page-"] [class*="contentTop-"] { height: auto !important; }',
+                'html.__bh_login_open [class*="page-"] [class*="title-"] { margin-top: 72px !important; margin-bottom: 24px !important; font-size: 22px !important; padding: 0 16px !important; }'
               ].join('\n');
               host.appendChild(st);
             };
+            var isLoginRoute = function() {
+              try {
+                var p = String(location.pathname || '').toLowerCase();
+                return p === '/login' || p.indexOf('/login/') === 0 || p === '/autologin' || p.indexOf('/autologin/') === 0;
+              } catch (_) {
+                return false;
+              }
+            };
             var hasVisibleLoginOverlay = function() {
+              if (isLoginRoute()) return true;
               try {
                 var list = document.querySelectorAll('iframe');
                 for (var i = 0; i < list.length; i++) {
@@ -1516,6 +1529,11 @@ object GamePreloadScript {
                 var activeFrames = document.querySelectorAll('iframe.__bh_game_iframe');
                 for (var i = 0; i < activeFrames.length; i++) {
                   activeFrames[i].classList.remove('__bh_game_iframe');
+                  activeFrames[i].__bhWatchingPaint = false;
+                }
+                var ancestors = document.querySelectorAll('.__bh_fit_ancestor');
+                for (var j = 0; j < ancestors.length; j++) {
+                  ancestors[j].classList.remove('__bh_fit_ancestor');
                 }
               } catch (_) {}
             };
@@ -1537,8 +1555,14 @@ object GamePreloadScript {
                   return null;
                 }
                 if (document.documentElement) document.documentElement.classList.remove('__bh_login_open');
-                if (loginNotified && gameBridge) gameBridge.postMessage(JSON.stringify({ type: 'loading' }));
-                loginNotified = false;
+                if (loginNotified) {
+                  loginNotified = false;
+                  stageSent = false;
+                  readySent = false;
+                  window.__bhPendingStageVisible = false;
+                  fitDoneCount = 0;
+                  if (gameBridge) gameBridge.postMessage(JSON.stringify({ type: 'loading' }));
+                }
                 var byId = document.getElementById('game-iframe');
                 if (byId) {
                   var idSrc = String(byId.src || '').toLowerCase();
@@ -1742,10 +1766,34 @@ object GamePreloadScript {
             var scheduleGameFit = function() {
               applyGameFit();
             };
+            var ensureFitWatchers = function() {
+              if (!fitObs && typeof MutationObserver !== 'undefined') {
+                fitObs = new MutationObserver(scheduleGameFit);
+                fitObs.observe(document.documentElement || document, { childList: true, subtree: true });
+              }
+              if (!fitPollId) {
+                fitPollId = setInterval(applyGameFit, 2000);
+              }
+            };
             ensureFitStyle();
-            if (typeof MutationObserver !== 'undefined') {
-              fitObs = new MutationObserver(scheduleGameFit);
-              fitObs.observe(document.documentElement || document, { childList: true, subtree: true });
+            ensureFitWatchers();
+            if (fitIsTopShell && window.history && !window.history.__bhRouteHooked) {
+              window.history.__bhRouteHooked = true;
+              var onSpaRouteChange = function() {
+                ensureFitWatchers();
+                setTimeout(applyGameFit, 0);
+              };
+              ['pushState', 'replaceState'].forEach(function(fnName) {
+                var origFn = window.history[fnName];
+                if (typeof origFn === 'function') {
+                  window.history[fnName] = function() {
+                    var res = origFn.apply(this, arguments);
+                    onSpaRouteChange();
+                    return res;
+                  };
+                }
+              });
+              window.addEventListener('popstate', onSpaRouteChange);
             }
             if (document.readyState === 'loading') {
               document.addEventListener('DOMContentLoaded', applyGameFit, { once: true });
@@ -1753,7 +1801,6 @@ object GamePreloadScript {
               applyGameFit();
             }
             window.addEventListener('resize', scheduleGameFit);
-            fitPollId = setInterval(applyGameFit, 2000);
           }
         } catch (_) {}
       })();

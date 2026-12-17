@@ -163,6 +163,7 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
   var showAddAccountDialog by remember { mutableStateOf(false) }
   var showImportDialog by remember { mutableStateOf(false) }
   var toolbarPinned by remember { mutableStateOf(false) }
+  val toolbarPositionState = remember { GameToolbarPositionState() }
 
   val gameId = state.activeAccountId?.takeIf { it in state.runningAccountIds }
   val isFullscreenGame = state.settings.fullscreenMode && (gameId != null || !state.isInitialized)
@@ -264,6 +265,7 @@ fun BigHeroApp(viewModel: BigHeroViewModel) {
             clicking = gameId in state.clickingAccountIds,
             pinned = toolbarPinned,
             onPinnedChange = { toolbarPinned = it },
+            positionState = toolbarPositionState,
           ) { collapse, onTogglePin ->
             TopShellBar(
               state = state,
@@ -905,12 +907,16 @@ private fun GameWebViewStage(
   val currentLoadState = loadStates[activeAccountId]
   var dismissedLoading by remember(activeAccountId, reloadNonce) { mutableStateOf(false) }
   LaunchedEffect(currentLoadState) {
-    if (currentLoadState == AccountLoadState.LOADING || currentLoadState == AccountLoadState.READY) {
+    if (currentLoadState == AccountLoadState.LOADING ||
+      currentLoadState == AccountLoadState.READY ||
+      currentLoadState == AccountLoadState.LOGIN
+    ) {
       dismissedLoading = false
     }
   }
-  val showEnteringOverlay = currentLoadState != AccountLoadState.READY && !dismissedLoading
-  BackHandler(enabled = dismissedLoading && currentLoadState != AccountLoadState.READY) {
+  val isOverlaySuppressed = currentLoadState == AccountLoadState.READY || currentLoadState == AccountLoadState.LOGIN
+  val showEnteringOverlay = !isOverlaySuppressed && !dismissedLoading
+  BackHandler(enabled = dismissedLoading && !isOverlaySuppressed) {
     dismissedLoading = false
   }
 
@@ -1421,7 +1427,6 @@ private fun EnteringGameOverlay(
   loadState: AccountLoadState? = null,
   onRetry: (() -> Unit)? = null,
 ) {
-  val login = loadState == AccountLoadState.LOGIN
   val retry = loadState == AccountLoadState.DELAYED || loadState == AccountLoadState.ERROR
   Box(
     modifier = Modifier
@@ -1461,7 +1466,6 @@ private fun EnteringGameOverlay(
       }
       Text(
         text = when (loadState) {
-          AccountLoadState.LOGIN -> "请先登录游戏"
           AccountLoadState.ERROR -> "游戏加载失败"
           AccountLoadState.ENTERING -> "正在进入游戏"
           AccountLoadState.DELAYED -> "仍在加载游戏资源"
@@ -1480,10 +1484,10 @@ private fun EnteringGameOverlay(
           overflow = TextOverflow.Ellipsis,
         )
       }
-      if (!login && loadState != AccountLoadState.ERROR) LoadingDots()
+      if (loadState != AccountLoadState.ERROR) LoadingDots()
     }
 
-    if (onRevealPage != null && (login || retry)) {
+    if (onRevealPage != null && retry) {
       Row(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1495,18 +1499,18 @@ private fun EnteringGameOverlay(
         Surface(
           onClick = onRevealPage,
           shape = CircleShape,
-          color = if (login) CeladonColors.DarkPrimary else Color(0x10FFFFFF),
+          color = Color(0x10FFFFFF),
           border = BorderStroke(1.dp, Color(0x33FFFFFF)),
           modifier = Modifier.testTag("show_login"),
         ) {
           Text(
-            text = if (login) "前往登录" else "查看登录页",
+            text = "查看登录页",
             fontSize = 13.sp,
-            color = if (login) CeladonColors.DarkOnPrimary else Color(0xFFDCE8E4),
+            color = Color(0xFFDCE8E4),
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
           )
         }
-        if (retry && onRetry != null) {
+        if (onRetry != null) {
           Button(
             onClick = onRetry,
             colors = ButtonDefaults.buttonColors(CeladonColors.DarkPrimary, CeladonColors.DarkOnPrimary),

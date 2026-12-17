@@ -119,4 +119,17 @@ class GamePreloadScriptTest {
     assertTrue(fsScript.contains("window.__bhSetViewportSize = function(w, h)"))
     assertTrue(fsScript.contains("html:not(.__bh_login_open) iframe#game-iframe"))
   }
+
+  @Test
+  fun build_detectsLoginRoutesAndSpaHistoryTransitions() {
+    val script = GamePreloadScript.build(18080, "test")
+
+    assertTrue(script.contains("var isLoginRoute = function()"))
+    assertTrue(script.contains("p === '/login' || p.indexOf('/login/') === 0 || p === '/autologin' || p.indexOf('/autologin/') === 0"))
+    assertTrue(script.contains("if (isLoginRoute()) return true;"))
+    assertTrue(script.contains("window.history.__bhRouteHooked = true;"))
+    assertTrue(script.contains("['pushState', 'replaceState'].forEach"))
+    assertTrue(script.contains("window.addEventListener('popstate', onSpaRouteChange)"))
+    assertTrue(script.contains("activeFrames[i].__bhWatchingPaint = false;"))
+  }
 }

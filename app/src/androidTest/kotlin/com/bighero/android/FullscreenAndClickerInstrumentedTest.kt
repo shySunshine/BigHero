@@ -206,6 +206,53 @@ class FullscreenAndClickerInstrumentedTest {
   }
 
   @Test
+  fun fullscreen_expandedMenuBarCanBeDraggedAndRemembersPlacement() {
+    val stageBounds = composeRule.onNodeWithTag("game_stage").getUnclippedBoundsInRoot()
+    expandToolbar()
+
+    val menu = composeRule.onNodeWithTag("game_toolbar_menu").assertIsDisplayed()
+    val beforeDrag = menu.getUnclippedBoundsInRoot()
+
+    // 拖动展开后的菜单栏向下放置，松手不误触内部按钮。
+    menu.performTouchInput {
+      swipe(
+        start = center,
+        end = center + Offset(0f, 480f),
+        durationMillis = 260,
+      )
+    }
+    composeRule.waitForIdle()
+
+    val afterDrag = menu.getUnclippedBoundsInRoot()
+    assertTrue(
+      "Expanded menu should move down when dragged: before=${beforeDrag.top}, after=${afterDrag.top}",
+      afterDrag.top.value > beforeDrag.top.value + 80f,
+    )
+    assertTrue(
+      "Expanded menu must stay within stage bounds: bottom=${afterDrag.bottom}, stageBottom=${stageBounds.bottom}",
+      afterDrag.bottom <= stageBounds.bottom,
+    )
+    // 拖动过程不应误触连点器或设置弹层。
+    composeRule.onNodeWithTag("clicker_toggle_btn").assertDoesNotExist()
+    composeRule.onNodeWithTag("btn_clicker").assertIsDisplayed()
+
+    // 置顶后收起再展开，验证菜单栏记住自定义放置位置且按钮可正常点击。
+    composeRule.onNodeWithTag("game_toolbar_pin").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("game_toolbar_collapse").performClick()
+    assertBackInGame()
+
+    expandToolbar()
+    val reopened = composeRule.onNodeWithTag("game_toolbar_menu").assertIsDisplayed().getUnclippedBoundsInRoot()
+    assertEquals(afterDrag.top.value, reopened.top.value, 2f)
+
+    // 拖动放置后点击按钮仍正常响应。
+    composeRule.onNodeWithTag("btn_clicker").performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("clicker_toggle_btn").assertIsDisplayed()
+  }
+
+  @Test
   fun loadingOverlay_coversDesktopAndBlankCanvasUntilGamePaints() {
     val model = foregroundModel()
     val id = requireNotNull(model.uiState.value.activeAccountId)
@@ -237,11 +284,8 @@ class FullscreenAndClickerInstrumentedTest {
     composeRule.onNodeWithTag("show_login").assertDoesNotExist()
     evaluate(view, "window.__bhBridge.postMessage(JSON.stringify({type:'login'}))")
     composeRule.waitUntil(5_000L) { model.accountLoadStates.value[id] == AccountLoadState.LOGIN }
-    composeRule.onNodeWithTag("show_login").assertIsDisplayed().performClick()
     composeRule.waitForIdle()
     cover.assertDoesNotExist()
-    composeRule.runOnIdle { composeRule.activity.onBackPressedDispatcher.onBackPressed() }
-    cover.assertIsDisplayed()
     evaluate(view, "window.__bhBridge.postMessage(JSON.stringify({type:'loading'}))")
     composeRule.waitUntil(5_000L) { model.accountLoadStates.value[id] == AccountLoadState.LOADING }
     composeRule.waitForIdle()
@@ -291,8 +335,49 @@ class FullscreenAndClickerInstrumentedTest {
     composeRule.waitUntil(35_000L) { model.accountLoadStates.value[id] == AccountLoadState.DELAYED }
     composeRule.onNodeWithTag("entering_game_overlay").assertIsDisplayed()
     composeRule.onNodeWithTag("retry_loading").assertIsDisplayed()
+    composeRule.onNodeWithTag("show_login").assertIsDisplayed().performClick()
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("entering_game_overlay").assertDoesNotExist()
+    composeRule.runOnIdle { composeRule.activity.onBackPressedDispatcher.onBackPressed() }
+    composeRule.onNodeWithTag("entering_game_overlay").assertIsDisplayed()
     evaluate(view, "addCanvas()")
     composeRule.waitUntil(8_000L) { model.accountLoadStates.value[id] == AccountLoadState.READY }
+    composeRule.onNodeWithTag("entering_game_overlay").assertDoesNotExist()
+  }
+
+  @Test
+  fun loadingOverlay_autoRevealsLoginRouteAndRecoversOnSpaGameTransition() {
+    val model = foregroundModel()
+    val id = requireNotNull(model.uiState.value.activeAccountId)
+    val view = composeRule.runOnUiThread { model.runtime.localRunningViews().getValue(id) }
+    val loginHtml = """
+      <html><body><div id="root"><div>登录游戏中心，畅玩小游戏！</div></div>
+      <script>
+        function enterGame() {
+          history.replaceState(null, '', '/game/xxyx2060170000354938');
+          document.body.innerHTML = '<iframe id="game-iframe" src="about:blank"></iframe>';
+          const doc = document.getElementById('game-iframe').contentDocument;
+          doc.body.innerHTML = '<div id="game-container"><canvas class="main" style="position:fixed;inset:0;width:100%;height:100%"></canvas></div>';
+          const ctx = doc.querySelector('canvas').getContext('2d');
+          window.paintGame = function() { ctx.fillStyle = 'orange'; ctx.fillRect(0,0,300,150); };
+        }
+      </script></body></html>
+    """.trimIndent()
+    composeRule.runOnUiThread {
+      view.loadDataWithBaseURL("https://www.wanyiwan.top/login/xxyx2060170000354938", loginHtml, "text/html", "UTF-8", null)
+    }
+    composeRule.waitUntil(5_000L) { model.accountLoadStates.value[id] == AccountLoadState.LOGIN }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("entering_game_overlay").assertDoesNotExist()
+
+    evaluate(view, "enterGame()")
+    composeRule.waitUntil(5_000L) { model.accountLoadStates.value[id] == AccountLoadState.LOADING }
+    composeRule.waitForIdle()
+    composeRule.onNodeWithTag("entering_game_overlay").assertIsDisplayed()
+
+    evaluate(view, "paintGame()")
+    composeRule.waitUntil(8_000L) { model.accountLoadStates.value[id] == AccountLoadState.READY }
+    composeRule.waitForIdle()
     composeRule.onNodeWithTag("entering_game_overlay").assertDoesNotExist()
   }
 

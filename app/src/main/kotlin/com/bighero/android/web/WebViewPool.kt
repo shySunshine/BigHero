@@ -216,6 +216,16 @@ class WebViewPool(private val appContext: Context) {
     }
   }
 
+  private fun markAccountLogin(accountId: String) {
+    readyTimeoutRunnables.remove(accountId)?.let { mainHandler.removeCallbacks(it) }
+    readyDeferreds[accountId]?.complete(Unit)
+    if (!views.containsKey(accountId)) return
+    if (_loadStates.value[accountId] != AccountLoadState.LOGIN) {
+      _loadStates.update { it + (accountId to AccountLoadState.LOGIN) }
+    }
+    mainHandler.post { refreshAllRuntimePolicies() }
+  }
+
   private fun markAccountReady(accountId: String) {
     readyTimeoutRunnables.remove(accountId)?.let { mainHandler.removeCallbacks(it) }
     readyDeferreds[accountId]?.complete(Unit)
@@ -227,11 +237,12 @@ class WebViewPool(private val appContext: Context) {
   }
 
   /**
-   * Suspends until [accountId] reaches READY (WebGL rendering started) or [timeoutMs] elapses.
+   * Suspends until [accountId] reaches READY/LOGIN or [timeoutMs] elapses.
    * Used by `startAllAccounts` to serialize heavy Wasm compilations and prevent load-screen stalls.
    */
   suspend fun awaitReady(accountId: String, timeoutMs: Long = 20_000L): Boolean {
-    if (_loadStates.value[accountId] == AccountLoadState.READY) return true
+    val state = _loadStates.value[accountId]
+    if (state == AccountLoadState.READY || state == AccountLoadState.LOGIN) return true
     val deferred = readyDeferreds[accountId] ?: return true
     return withTimeoutOrNull(timeoutMs) {
       deferred.await()
@@ -935,7 +946,7 @@ class WebViewPool(private val appContext: Context) {
           when (type) {
             "ready" -> markAccountReady(account.id)
             "stage_ready" -> markAccountEntering(account.id)
-            "login" -> _loadStates.update { it + (account.id to AccountLoadState.LOGIN) }
+            "login" -> markAccountLogin(account.id)
             "loading" -> markAccountLoading(account.id)
             else -> return@addWebMessageListener
           }
@@ -1005,8 +1016,25 @@ class WebViewPool(private val appContext: Context) {
 
       override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
         super.onPageStarted(view, url, favicon)
-        if (views[account.id] === view && _loadStates.value[account.id] != AccountLoadState.LOADING) {
+        if (views[account.id] !== view) return
+        if (isLoginPageUrl(url)) {
+          markAccountLogin(account.id)
+        } else if (_loadStates.value[account.id] != AccountLoadState.LOADING) {
           markAccountLoading(account.id)
+        }
+      }
+
+      override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+        super.doUpdateVisitedHistory(view, url, isReload)
+        if (view == null || views[account.id] !== view) return
+        if (isLoginPageUrl(url)) {
+          markAccountLogin(account.id)
+        } else if (_loadStates.value[account.id] == AccountLoadState.LOGIN) {
+          if (isWanyiwanGamePageUrl(url)) {
+            markAccountLoading(account.id)
+          } else {
+            markAccountReady(account.id)
+          }
         }
       }
 
@@ -1015,11 +1043,19 @@ class WebViewPool(private val appContext: Context) {
         if (view == null || views[account.id] !== view) return
         applyRuntimePolicyForView(account.id, view, force = true)
         pushViewportSizeToWebView(view)
+        if (isLoginPageUrl(url)) {
+          if (_loadStates.value[account.id] != AccountLoadState.ERROR) {
+            markAccountLogin(account.id)
+          }
+          return
+        }
         val finishedHost = url?.let { runCatching { URI(it).host.orEmpty() }.getOrNull() }.orEmpty()
-        val accountHost = runCatching { URI(safeUrl).host.orEmpty() }.getOrNull().orEmpty()
-        val isGame = SecurityUtils.rootDomain(accountHost) == "wanyiwan.top" ||
-          SecurityUtils.rootDomain(finishedHost) == "wanyiwan.top"
-        if (!isGame && finishedHost.isNotEmpty() && _loadStates.value[account.id] != AccountLoadState.ERROR) {
+        val isWanyiwanGame = if (finishedHost.isNotEmpty()) {
+          isWanyiwanGamePageUrl(url)
+        } else {
+          isWanyiwanGamePageUrl(safeUrl)
+        }
+        if (!isWanyiwanGame && finishedHost.isNotEmpty() && _loadStates.value[account.id] != AccountLoadState.ERROR) {
           markAccountReady(account.id)
         }
       }
@@ -1089,5 +1125,49 @@ class WebViewPool(private val appContext: Context) {
     private const val READY_FALLBACK_TIMEOUT_MS = 25_000L
     private const val RIPPLE_MIN_INTERVAL_MS = 250L
     private const val MAX_IN_FLIGHT_CLICKS = 1
+
+    private val KNOWN_LOGIN_HOSTS = setOf(
+      "auth.alipay.com",
+      "my.alipay.com",
+      "openauth.alipay.com",
+      "passport.4399.com",
+      "ptlogin.4399.com",
+    )
+
+    internal fun isLoginPageUrl(url: String?): Boolean {
+      if (url.isNullOrBlank()) return false
+      val uri = runCatching { URI(url) }.getOrNull() ?: return false
+      val scheme = uri.scheme?.lowercase() ?: return false
+      if (scheme != "http" && scheme != "https") return false
+      val host = uri.host?.lowercase().orEmpty()
+      if (host.isEmpty()) return false
+      val path = uri.path?.lowercase().orEmpty()
+      val root = SecurityUtils.rootDomain(host)
+      if (root == "wanyiwan.top") {
+        return path == "/login" ||
+          path.startsWith("/login/") ||
+          path == "/autologin" ||
+          path.startsWith("/autologin/")
+      }
+      if (host in KNOWN_LOGIN_HOSTS) return true
+      return host.startsWith("auth.") ||
+        host.startsWith("login.") ||
+        host.startsWith("passport.") ||
+        host.startsWith("oauth.") ||
+        host.startsWith("openauth.")
+    }
+
+    internal fun isWanyiwanGamePageUrl(url: String?): Boolean {
+      if (url.isNullOrBlank()) return false
+      val uri = runCatching { URI(url) }.getOrNull() ?: return false
+      val host = uri.host?.lowercase().orEmpty()
+      if (SecurityUtils.rootDomain(host) != "wanyiwan.top") return false
+      if (isLoginPageUrl(url)) return false
+      val path = uri.path?.lowercase().orEmpty()
+      return path != "/home" &&
+        !path.startsWith("/home/") &&
+        path != "/portal" &&
+        !path.startsWith("/portal/")
+    }
   }
 }

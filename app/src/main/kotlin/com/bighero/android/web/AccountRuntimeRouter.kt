@@ -118,7 +118,7 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
             _loadStates.update { it - accountId }
           } else {
             _loadStates.update { it + (accountId to state) }
-            if (state == AccountLoadState.READY) {
+            if (state == AccountLoadState.READY || state == AccountLoadState.LOGIN) {
               remoteReadyDeferreds[accountId]?.complete(Unit)
             }
           }
@@ -197,7 +197,8 @@ class AccountRuntimeRouter(private val appContext: Context) : ClickDispatcher {
     if (slot == 0) {
       return localPool.awaitReady(accountId, timeoutMs)
     }
-    if (_loadStates.value[accountId] == AccountLoadState.READY) return true
+    val state = _loadStates.value[accountId]
+    if (state == AccountLoadState.READY || state == AccountLoadState.LOGIN) return true
     val deferred = remoteReadyDeferreds[accountId] ?: return true
     return withTimeoutOrNull(timeoutMs) {
       deferred.await()
